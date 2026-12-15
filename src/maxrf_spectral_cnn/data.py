@@ -101,16 +101,11 @@ def iter_synthetic(
     names = info.line_names if label_names is None else tuple(label_names)
     idx = column_indices(info, names)
     stop = info.n_spectra if stop is None else min(stop, info.n_spectra)
-    # h5py fancy indexing needs increasing indices: read sorted, then reorder.
-    order = np.argsort(idx)
-    sorted_idx = idx[order]
-    inverse = np.empty_like(order)
-    inverse[order] = np.arange(len(order))
     with h5py.File(info.path, "r") as f:
         ds_x, ds_y = f["data"], f["labels"]
         for a in range(start, stop, chunk_size):
             b = min(a + chunk_size, stop)
             x = _read_rows(ds_x, a, b).astype(dtype, copy=False)
-            y = _read_rows(ds_y, a, b)  # all columns: one contiguous read, then select
-            y = y[:, sorted_idx][:, inverse].astype(dtype, copy=False)
+            # Read all columns (one contiguous read), then select in the requested order.
+            y = _read_rows(ds_y, a, b)[:, idx].astype(dtype, copy=False)
             yield x, y

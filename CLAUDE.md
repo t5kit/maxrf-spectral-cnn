@@ -31,7 +31,7 @@ files in `notes/` if the directory exists.
   A second set without the lead-white layer
 - Input: spectrum from 0 to 30 keV, resampled from 2048 to 1024 bins
 - Output: net counts for 58 XRF series/lines (38 series in table S2, 20 single lines in
-  table S3)
+  table S3, says the text; table S3 actually lists 21)
 - Network (Materials and Methods, steps 1–10):
   1. Multiply the spectrum by a scale factor and add Poisson noise
   2. Conv1d 24, kernel 5, padding 2 → 24×1024; max-pool 2 + ReLU → 24×512
@@ -71,6 +71,8 @@ files in `notes/` if the directory exists.
   - Distribution of the scale factor in [0.05, 100] is not stated: use log-uniform
     (covers several orders of magnitude, as the text intends); keep uniform as an option
   - Labels are multiplied by the same scale factor as the spectrum
+  - The text says 58 outputs (38 + 20) but table S3 lists 21 single lines. Use all 59
+    (`lines.OUTPUT_LINES`); Kα / Kβ are the `KL` / `KM` columns of the files
 - Validation: held-out synthetic spectra (exact labels) first; on the Raphael scans,
   compare with PyMca fits of a small crop (we run PyMca ourselves if the files do not
   contain reference maps)
@@ -103,7 +105,7 @@ src/maxrf_spectral_cnn/
 | Step | Work | How to check |
 |---|---|---|
 | 1 | Read the Zenodo files: structure, line names, label scale; small download first | Shapes and names printed; plots of a few spectra |
-| 2 | Model, augmentation and loss | Output 58; no biases; doubling the input doubles the output before Softplus |
+| 2 | Model, augmentation and loss | Output 59 (see section 2); no biases; doubling the input doubles the output before Softplus |
 | 3 | Training (two phases + Softplus) on synthetic data | Held-out synthetic error per line |
 | 4 | Streamed inference over a scan; elemental maps | Maps look like the paper's Fig. 3 |
 | 5 | Comparison with PyMca on a crop | Per-pixel scatter like Fig. 7 |
