@@ -16,6 +16,7 @@ The files are read in slices, never as a whole.
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,3 +110,84 @@ def iter_synthetic(
             # Read all columns (one contiguous read), then select in the requested order.
             y = _read_rows(ds_y, a, b)[:, idx].astype(dtype, copy=False)
             yield x, y
+
+
+def load_synthetic(
+    path: str | Path,
+    label_names: Sequence[str],
+    chunk_size: int = 8192,
+    dtype=np.float32,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read a whole synthetic file into memory as ``(spectra, labels)`` in ``dtype``.
+
+    For training only: the synthetic files are small enough (at most ~5 GB as float64,
+    half as float32). Read in chunks so the float64 copy never exists in full.
+    """
+    info = read_info(path)
+    x = np.empty((info.n_spectra, info.n_channels), dtype=dtype)
+    y = np.empty((info.n_spectra, len(label_names)), dtype=dtype)
+    a = 0
+    for xs, ys in iter_synthetic(path, chunk_size, label_names, dtype=dtype):
+        x[a : a + len(xs)], y[a : a + len(ys)] = xs, ys
+        a += len(xs)
+    return x, y
+
+
+def split_indices(n: int, val_frac: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Fixed random split of ``range(n)`` into sorted (train, validation) indices."""
+    perm = np.random.default_rng(seed).permutation(n)
+    n_val = int(round(n * val_frac))
+    return np.sort(perm[n_val:]), np.sort(perm[:n_val])
+
+
+def _file_seed(path: Path, seed: int) -> int:
+    """Seed of the split of one file: depends on the file name, not on the file order."""
+    return seed + zlib.crc32(path.name.encode())
+
+
+def load_split(
+    paths: Sequence[str | Path],
+    label_names: Sequence[str],
+    val_frac: float,
+    seed: int,
+    with_train: bool = True,
+    chunk_size: int = 8192,
+    dtype=np.float32,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Read several synthetic files into ``{"train": (x, y), "val": (x, y)}``.
+
+    Each file is split with :func:`split_indices` (seed from the file name), so the
+    validation spectra stay the same whatever files are added. The output arrays are
+    allocated once and filled chunk by chunk: peak memory stays close to their size.
+    """
+    infos = [read_info(p) for p in paths]
+    splits = [split_indices(i.n_spectra, val_frac, _file_seed(i.path, seed)) for i in infos]
+    parts = ["train", "val"] if with_train else ["val"]
+    sizes = {
+        "train": sum(len(tr) for tr, _ in splits),
+        "val": sum(len(va) for _, va in splits),
+    }
+    n_ch = {i.n_channels for i in infos}
+    if len(n_ch) != 1:
+        raise ValueError(f"files have different channel counts: {n_ch}")
+    (c,) = n_ch
+    out = {
+        k: (np.empty((sizes[k], c), dtype), np.empty((sizes[k], len(label_names)), dtype))
+        for k in parts
+    }
+    fill = dict.fromkeys(parts, 0)
+    for info, (_, va) in zip(infos, splits, strict=True):
+        is_val = np.zeros(info.n_spectra, dtype=bool)
+        is_val[va] = True
+        a = 0
+        for xs, ys in iter_synthetic(info.path, chunk_size, label_names, dtype=dtype):
+            m = is_val[a : a + len(xs)]
+            a += len(xs)
+            for k, sel in (("train", ~m), ("val", m)):
+                if k not in out:
+                    continue
+                n = int(sel.sum())
+                out[k][0][fill[k] : fill[k] + n] = xs[sel]
+                out[k][1][fill[k] : fill[k] + n] = ys[sel]
+                fill[k] += n
+    return out

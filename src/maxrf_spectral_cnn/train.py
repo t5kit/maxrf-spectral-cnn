@@ -1,11 +1,32 @@
-"""Training (phases in ``model.set_phase``). For now: the loss of the paper.
+"""Training on the synthetic spectra: phase 1 (FC1 frozen), phase 2, phase 3 (Softplus).
 
-The training loop is added in plan step 3.
+Usage (local or Colab):
+    python -m maxrf_spectral_cnn.train --data data/raw/Rh231_*.h5 --out results/step3
+
+Runs resume from ``<out>/last.pt`` when it exists, so a run cut by a time limit (e.g. a
+Colab session) continues where it stopped. Optimizer: Adam, lr 1e-4, batch 512 (paper).
+The number of steps per phase is not given in the paper: set it with ``--phase-steps``.
 """
 
 from __future__ import annotations
 
+import argparse
+import csv
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
 import torch
+
+from .augment import sample_scale, scale_and_noise
+from .data import load_split
+from .lines import OUTPUT_LINES
+from .model import SpectralCNN, set_phase
+
+LABEL_COLUMNS = (*OUTPUT_LINES, "time")  # live time is the base of the scale factor
 
 
 def scaled_l1_loss(pred: torch.Tensor, target: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -16,3 +37,201 @@ def scaled_l1_loss(pred: torch.Tensor, target: torch.Tensor, scale: torch.Tensor
     """
     per_spectrum = (pred - target).abs().mean(dim=1)
     return (per_spectrum / scale).mean()
+
+
+@dataclass
+class TrainConfig:
+    data: list[str] = field(default_factory=list)
+    out: str = "results/step3"
+    phase_steps: tuple[int, int, int] = (50_000, 150_000, 50_000)
+    batch_size: int = 512
+    lr: float = 1e-4
+    scale_dist: str = "loguniform"
+    val_frac: float = 0.05
+    val_max: int = 20_000  # validation spectra used during training (fixed noise)
+    eval_every: int = 1000
+    ckpt_every: int = 2000
+    seed: int = 0
+    extra_relu: bool = False
+    device: str = "auto"
+    stop_after_minutes: float | None = None  # save and exit (for session time limits)
+    stop_at_step: int | None = None  # save and exit at this step (for tests)
+
+
+def pick_device(name: str = "auto") -> torch.device:
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _sync(dev: torch.device) -> None:
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    elif dev.type == "mps":
+        torch.mps.synchronize()
+
+
+def _save(obj: dict, path: Path) -> None:
+    tmp = path.with_suffix(".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)  # never leave a half-written checkpoint
+
+
+def _fixed_validation(x, y, cfg: TrainConfig, dev: torch.device):
+    """Validation batch with fixed scale factors and fixed Poisson noise."""
+    n = min(len(x), cfg.val_max)
+    idx = np.sort(np.random.default_rng(cfg.seed).permutation(len(x))[:n])
+    xs = torch.from_numpy(x[idx]).to(dev)
+    ys = torch.from_numpy(y[idx]).to(dev)
+    g = torch.Generator(device=dev).manual_seed(cfg.seed + 1)
+    s = sample_scale(n, dist=cfg.scale_dist, generator=g, device=dev)
+    xn, yn = scale_and_noise(xs, ys[:, :-1], s, base=ys[:, -1], generator=g)
+    return xn, yn, s
+
+
+@torch.no_grad()
+def _val_loss(model, val, batch: int = 4096) -> float:
+    model.eval()
+    xn, yn, s = val
+    total = 0.0
+    for a in range(0, len(xn), batch):
+        p = model(xn[a : a + batch])
+        total += scaled_l1_loss(p, yn[a : a + batch], s[a : a + batch]).item() * len(p)
+    model.train()
+    return total / max(len(xn), 1)
+
+
+def train(cfg: TrainConfig, data: dict | None = None) -> Path:
+    """Run (or resume) the three phases. ``data`` = ``load_split(...)`` output, or None to
+    read ``cfg.data``. Returns the path of the last checkpoint written."""
+    dev = pick_device(cfg.device)
+    out = Path(cfg.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+
+    t_load = time.time()
+    if data is None:
+        data = load_split(cfg.data, LABEL_COLUMNS, cfg.val_frac, cfg.seed)
+    x_tr, y_tr = data["train"]
+    print(f"data: {len(x_tr)} train, {len(data['val'][0])} val spectra "
+          f"({time.time() - t_load:.0f} s); device {dev}", flush=True)  # fmt: skip
+    val = _fixed_validation(*data["val"], cfg, dev)
+    x_tr = torch.from_numpy(x_tr).to(dev)
+    y_tr = torch.from_numpy(y_tr).to(dev)
+
+    torch.manual_seed(cfg.seed)
+    model = SpectralCNN(n_out=y_tr.shape[1] - 1, n_channels=x_tr.shape[1],
+                        extra_relu=cfg.extra_relu).to(dev)  # fmt: skip
+    # One Adam over all weights: frozen FC1 has no gradient in phase 1, so Adam skips it.
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    step = 0
+    last = out / "last.pt"
+    if last.exists():
+        ck = torch.load(last, map_location=dev, weights_only=False)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["optim"])
+        step = ck["step"]
+        print(f"resumed from {last} at step {step}", flush=True)
+
+    bounds = np.cumsum(cfg.phase_steps)
+    total = int(bounds[-1])
+    end = total if cfg.stop_at_step is None else min(total, cfg.stop_at_step)
+
+    def phase_of(s: int) -> int:
+        return 1 + int(np.searchsorted(bounds[:-1], s, side="right"))
+
+    def checkpoint() -> None:
+        _save({"model": model.state_dict(), "optim": opt.state_dict(), "step": step,
+               "config": asdict(cfg), "output_lines": list(OUTPUT_LINES)}, last)  # fmt: skip
+
+    log_path = out / "log.csv"
+    new_log = not log_path.exists()
+    log = open(log_path, "a", newline="")
+    writer = csv.writer(log)
+    if new_log:
+        writer.writerow(["step", "phase", "train_loss", "val_loss", "spectra_per_s", "elapsed_s"])
+
+    # Batch sampling: seeded from the step, so a resumed run does not repeat batches.
+    g = torch.Generator(device=dev).manual_seed(cfg.seed * 1_000_003 + step)
+    phase = None
+    run_loss, run_n = torch.zeros((), device=dev), 0
+    t0 = t_mark = time.time()
+    n_mark = step
+    model.train()
+    while step < end:
+        if phase_of(step) != phase:
+            phase = phase_of(step)
+            set_phase(model, phase)
+            print(f"phase {phase} from step {step}", flush=True)
+        idx = torch.randint(0, len(x_tr), (cfg.batch_size,), device=dev, generator=g)
+        s = sample_scale(cfg.batch_size, dist=cfg.scale_dist, generator=g, device=dev)
+        yb = y_tr[idx]
+        xb, tb = scale_and_noise(x_tr[idx], yb[:, :-1], s, base=yb[:, -1], generator=g)
+        loss = scaled_l1_loss(model(xb), tb, s)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        step += 1
+        run_loss += loss.detach()  # stays on the device: no sync per step
+        run_n += 1
+
+        at_phase_end = step in bounds
+        timed_out = (cfg.stop_after_minutes is not None
+                     and time.time() - t0 > 60 * cfg.stop_after_minutes)  # fmt: skip
+        if step % cfg.eval_every == 0 or at_phase_end or step == end or timed_out:
+            _sync(dev)
+            now = time.time()
+            rate = (step - n_mark) * cfg.batch_size / max(now - t_mark, 1e-9)
+            vl = _val_loss(model, val)
+            tl = run_loss.item() / max(run_n, 1)
+            writer.writerow([step, phase, f"{tl:.5g}", f"{vl:.5g}", f"{rate:.0f}",
+                             f"{now - t0:.0f}"])  # fmt: skip
+            log.flush()
+            print(f"step {step:7d}  phase {phase}  train {tl:9.4g}  val {vl:9.4g}  "
+                  f"{rate:8.0f} spectra/s", flush=True)  # fmt: skip
+            run_loss, run_n, t_mark, n_mark = torch.zeros((), device=dev), 0, time.time(), step
+        if step % cfg.ckpt_every == 0 or at_phase_end or step == end or timed_out:
+            checkpoint()
+            if at_phase_end:
+                _save({"model": model.state_dict(), "step": step, "config": asdict(cfg),
+                       "output_lines": list(OUTPUT_LINES)},
+                      out / f"phase{phase}.pt")  # fmt: skip
+        if timed_out:
+            print(f"stopped after {cfg.stop_after_minutes} min at step {step}; "
+                  "run again to resume", flush=True)  # fmt: skip
+            break
+    log.close()
+    if step >= total:
+        print(f"done: {out / 'phase3.pt'}", flush=True)
+    return last
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="Train the spectral CNN on synthetic spectra.")
+    d = TrainConfig()
+    p.add_argument("--data", nargs="+", required=True, help="synthetic HDF5 files")
+    p.add_argument("--out", default=d.out)
+    p.add_argument("--phase-steps", nargs=3, type=int, default=d.phase_steps)
+    p.add_argument("--batch-size", type=int, default=d.batch_size)
+    p.add_argument("--lr", type=float, default=d.lr)
+    p.add_argument("--scale-dist", choices=["loguniform", "uniform"], default=d.scale_dist)
+    p.add_argument("--val-frac", type=float, default=d.val_frac)
+    p.add_argument("--val-max", type=int, default=d.val_max)
+    p.add_argument("--eval-every", type=int, default=d.eval_every)
+    p.add_argument("--ckpt-every", type=int, default=d.ckpt_every)
+    p.add_argument("--seed", type=int, default=d.seed)
+    p.add_argument("--extra-relu", action="store_true")
+    p.add_argument("--device", default=d.device)
+    p.add_argument("--stop-after-minutes", type=float)
+    p.add_argument("--stop-at-step", type=int)
+    a = p.parse_args(argv)
+    cfg = TrainConfig(**{k: (tuple(v) if k == "phase_steps" else v) for k, v in vars(a).items()})
+    train(cfg)
+
+
+if __name__ == "__main__":
+    main()
