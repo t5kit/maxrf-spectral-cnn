@@ -1,0 +1,171 @@
+"""Batched, streamed inference over a whole MA-XRF cube: elemental maps.
+
+Scan files of the Zenodo record (``Eterno*``, ``Vergine*``, ``Schiele``):
+
+- ``data``: spectra, shape (rows, cols, 1024), float64, not chunked
+- ``labels``: reference maps of the authors (deconvolution), shape (rows, cols, n_ref)
+- ``x``: energy axis (same as the synthetic files); attribute ``labels``: reference names
+
+The cube is read a block of rows at a time in a background thread while the device
+computes the previous block, so reading and computing overlap. The whole cube is never in
+memory; only the maps (rows x cols x 59, float32) are.
+
+Usage:
+    python -m maxrf_spectral_cnn.infer --ckpt phase3.pt --scan data/raw/Vergine_1024.h5 \
+        --out results/step4/Vergine_maps.h5
+"""
+
+from __future__ import annotations
+
+import argparse
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import h5py
+import numpy as np
+import torch
+
+from .model import SpectralCNN
+from .train import pick_device
+
+
+@dataclass(frozen=True)
+class ScanInfo:
+    path: Path
+    shape: tuple[int, int, int]  # rows, cols, channels
+    energy: np.ndarray
+    reference_names: tuple[str, ...]
+
+
+def read_scan_info(path: str | Path) -> ScanInfo:
+    path = Path(path)
+    with h5py.File(path, "r") as f:
+        shape = f["data"].shape
+        if len(shape) != 3:
+            raise ValueError(f"{path}: expected data (rows, cols, channels), got {shape}")
+        energy = f["x"][()] if "x" in f else np.arange(shape[2], dtype=np.float64)
+        names = tuple(str(s) for s in f.attrs.get("labels", ()))
+    return ScanInfo(path, shape, energy, names)
+
+
+def read_reference(path: str | Path, names: list[str]) -> np.ndarray:
+    """Reference maps (rows, cols, len(names)) of the authors, float32."""
+    info = read_scan_info(path)
+    idx = [info.reference_names.index(n) for n in names]
+    with h5py.File(path, "r") as f:
+        ref = f["labels"][()]  # small: rows x cols x ~33
+    return ref[..., idx].astype(np.float32)
+
+
+def load_model(ckpt_path: str | Path, device: torch.device | str = "cpu"):
+    """Model from a training checkpoint; Softplus on if the checkpoint is from phase 3."""
+    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+    cfg, lines = ck["config"], ck["output_lines"]
+    model = SpectralCNN(n_out=len(lines), extra_relu=cfg["extra_relu"])
+    model.load_state_dict(ck["model"])
+    model.softplus = ck["step"] > sum(cfg["phase_steps"][:2])
+    return model.to(device).eval(), list(lines), ck
+
+
+def _reader(path: Path, rows_per_block: int, q: queue.Queue) -> None:
+    try:
+        with h5py.File(path, "r") as f:
+            ds = f["data"]
+            for r in range(0, ds.shape[0], rows_per_block):
+                block = ds[r : r + rows_per_block].astype(np.float32)
+                q.put((r, block))
+        q.put(None)
+    except BaseException as e:  # hand the error to the consumer
+        q.put(e)
+
+
+@torch.no_grad()
+def predict_cube(
+    model: torch.nn.Module,
+    scan_path: str | Path,
+    device: torch.device | str,
+    batch_size: int = 8192,
+    rows_per_block: int | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Maps (rows, cols, n_out) for a whole scan, and timings.
+
+    Timings: ``read_wait_s`` = time spent waiting for the reader (0 when reading is
+    faster than computing), ``total_s``, ``spectra_per_s``.
+    """
+    device = torch.device(device)
+    info = read_scan_info(scan_path)
+    rows, cols, _ = info.shape
+    if rows_per_block is None:  # about 64 MB of float64 per block
+        rows_per_block = max(1, (64 << 20) // (cols * info.shape[2] * 8))
+    n_out = model.fc2.out_features
+    maps = np.empty((rows, cols, n_out), dtype=np.float32)
+
+    q: queue.Queue = queue.Queue(maxsize=2)
+    th = threading.Thread(target=_reader, args=(info.path, rows_per_block, q), daemon=True)
+    t0 = time.perf_counter()
+    th.start()
+    wait = 0.0
+    while True:
+        tw = time.perf_counter()
+        item = q.get()
+        wait += time.perf_counter() - tw
+        if item is None:
+            break
+        if isinstance(item, BaseException):
+            raise item
+        r, block = item
+        x = torch.from_numpy(block.reshape(-1, block.shape[-1])).to(device, non_blocking=True)
+        out = torch.cat([model(x[a : a + batch_size]) for a in range(0, len(x), batch_size)])
+        maps[r : r + block.shape[0]] = out.cpu().numpy().reshape(block.shape[0], cols, n_out)
+    th.join()
+    total = time.perf_counter() - t0
+    timing = {
+        "n_spectra": rows * cols,
+        "total_s": total,
+        "read_wait_s": wait,
+        "spectra_per_s": rows * cols / total,
+        "device": str(device),
+        "batch_size": batch_size,
+    }
+    return maps, timing
+
+
+def save_maps(path: str | Path, maps: np.ndarray, lines: list[str], meta: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as f:
+        f.create_dataset("maps", data=maps, chunks=(min(64, maps.shape[0]), *maps.shape[1:]))
+        f.attrs.create("lines", lines, dtype=h5py.string_dtype())
+        for k, v in meta.items():
+            f.attrs[k] = v
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="Elemental maps of a whole scan with the CNN.")
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--scan", required=True)
+    p.add_argument("--out", required=True, help="output HDF5 with the maps")
+    p.add_argument("--device", default="auto")
+    p.add_argument("--batch-size", type=int, default=8192)
+    a = p.parse_args(argv)
+
+    dev = pick_device(a.device)
+    model, lines, ck = load_model(a.ckpt, dev)
+    info = read_scan_info(a.scan)
+    print(f"{info.path.name}: {info.shape[0]} x {info.shape[1]} pixels, device {dev}, "
+          f"checkpoint step {ck['step']}, softplus {model.softplus}", flush=True)  # fmt: skip
+    # Warm-up (CUDA/MPS kernels) so the timing is the steady state.
+    model(torch.zeros(8, info.shape[2], device=dev))
+    maps, timing = predict_cube(model, a.scan, dev, a.batch_size)
+    print(f"{timing['n_spectra']} spectra in {timing['total_s']:.1f} s "
+          f"({timing['spectra_per_s']:.0f} spectra/s; "
+          f"waiting for disk {timing['read_wait_s']:.1f} s)")  # fmt: skip
+    save_maps(a.out, maps, lines, {**timing, "scan": info.path.name, "ckpt_step": ck["step"]})
+    print(f"saved {a.out}")
+
+
+if __name__ == "__main__":
+    main()
