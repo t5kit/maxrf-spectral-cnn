@@ -10,19 +10,28 @@ Unofficial PyTorch implementation of
 This project is not affiliated with the authors. As far as we know, no official code has
 been published; if it is, prefer it.
 
-**Status: work in progress.** Nothing here is validated yet.
+**Status: research code.** The whole pipeline runs (training, inference over a scan,
+comparison with PyMca, speed). It has been evaluated on the authors' held-out synthetic
+spectra and on one painting scan (`Vergine_1024.h5`). The results below are ours, not
+the paper's, and the training was shorter than in the paper.
 
-## Goal
+## What it does
 
-- The paper's 1D CNN that maps each XRF spectrum (1024 bins, 0–30 keV) to the net counts
-  of 58 emission lines, trained only on synthetic spectra with on-the-fly scaling and
-  Poisson noise.
-- Training on the authors' public synthetic dataset and evaluation on their public
-  MA-XRF scans of paintings by Raphael
-  ([Zenodo 12583799](https://zenodo.org/records/12583799), CC BY 4.0).
-- **Fast elemental maps on the GPU** (CUDA and Apple Silicon MPS): batched inference over
-  whole data cubes with millions of spectra, streamed from HDF5, with timings against
-  classical per-pixel fitting.
+- The paper's 1D CNN maps each XRF spectrum (1024 bins, 0–30 keV) to the net counts of
+  59 emission lines and series (see [Choices](#our-choices-where-the-paper-is-unclear)).
+  No biases and no normalization, so the output scales with the input.
+- Training only on the authors' public synthetic spectra, with a random scale factor
+  and Poisson noise drawn on the fly; three phases (first dense layer frozen, all
+  layers, then a Softplus output).
+- **Fast elemental maps on the GPU** (CUDA and Apple Silicon MPS): batched inference
+  over a whole data cube, streamed from HDF5 while the device computes.
+- Comparison with PyMca: with the reference maps stored in the scan files, and with our
+  own PyMca fit of a crop.
+
+Data: [Zenodo 12583799](https://zenodo.org/records/12583799) (CC BY 4.0, by the
+paper's authors). `Rh231_*` files are synthetic spectra with exact labels; `Eterno*`,
+`Vergine*` and `Schiele_1024.h5` are MA-XRF scans of paintings, with the authors'
+reference maps.
 
 ## Install
 
@@ -32,7 +41,138 @@ uv run pytest -q
 ```
 
 The datasets are not included in this repository. Download them from Zenodo into
-`data/`.
+`data/raw/` (start with `Rh231_gypsum_sr_1024.h5`, 0.13 GB).
+
+## Usage
+
+| Step | Command |
+|---|---|
+| Inspect a synthetic file | `uv run python scripts/inspect_data.py data/raw/Rh231_gypsum_sr_1024.h5` |
+| Train (all phases; resumes from `last.pt`) | `uv run python -m maxrf_spectral_cnn.train --data data/raw/Rh231_*.h5 --out results/step3 --phase-steps 20000 60000 20000` |
+| Error per line on held-out synthetic spectra | `uv run python scripts/eval_synthetic.py --ckpt results/step3/phase3.pt --data data/raw/Rh231_*.h5 --out results/step3/eval` |
+| Elemental maps of a scan | `uv run python -m maxrf_spectral_cnn.infer --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --out results/step4/Vergine/maps.h5` |
+| Compare with the file's reference maps | `uv run python scripts/compare_reference.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --out results/step4/Vergine` |
+| Cross-talk in the reference maps | `uv run python scripts/crosstalk.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --out results/step5/Vergine` |
+| Our own PyMca fit of a crop | `uv run python scripts/pymca_crop.py --scan data/raw/Vergine_1024.h5 --maps results/step4/Vergine/maps.h5 --rows 110 210 --cols 200 300 --out results/step5/Vergine_crop` |
+| Speed table | `uv run python -m maxrf_spectral_cnn.bench --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --devices cpu mps --pymca-rows 110 210 --pymca-cols 200 300 --out results/step6` |
+
+Each script explains its options and metrics with `-h`. Training and whole-scan
+inference on a free Google Colab GPU: `notebooks/train_colab.ipynb` and
+`notebooks/infer_colab.ipynb` (pack the code with `scripts/make_colab_zip.sh`).
+
+## Results
+
+All numbers come from one model, trained on the five `Rh231_*` files for
+20,000 + 60,000 + 20,000 steps of 512 spectra (about 2.7 h on a free Colab T4 GPU).
+5% of the synthetic spectra are held out.
+
+### 1. Held-out synthetic spectra (exact labels)
+
+The synthetic spectra are normalized to one second of measurement; the scale factor
+multiplies them before the Poisson noise. Median total counts per spectrum: about 1,000
+at scale 0.04, 2,600 at 0.1, 26,000 at 1.
+
+| Scale factor | 0.04 | 0.1 | 1 | 10 | 100 |
+|---|---|---|---|---|---|
+| Relative error, median over lines (lines with ≥ 10 true counts) | 8.1% | 6.6% | 3.7% | 2.5% | 2.1% |
+
+Where a line is absent, the CNN predicts more than 1 count in less than 1% of the
+spectra (median over lines).
+
+**Detection limit at low counts.** At scale 0.04 (the counts of the `Vergine` scan),
+fraction of spectra where the CNN gives at least half of the true counts:
+
+| True counts | 10–20 | 20–40 | 40–80 | ≥ 80 |
+|---|---|---|---|---|
+| Hg-L | 9% | 31% | 81% | 99% |
+| Au-L | 19% | 46% | 93% | 99% |
+| Zn-K | 47% | 82% | 100% | 100% |
+| Fe-K | 52% | 87% | 99% | 100% |
+| Mn-K | 54% | 85% | 99% | 100% |
+
+Below a few tens of counts the CNN tends to answer 0. This is what an L1 loss does
+(it predicts the median, and most lines are absent in most training spectra): it
+avoids false positives, and it also misses weak real signals. The limit depends on the
+line's share of the whole spectrum, not only on its counts.
+
+### 2. A painting scan: `Vergine_1024.h5` against the file's reference maps
+
+407 × 657 pixels, about 1,000–1,400 counts per pixel.
+
+| Line | Sum CNN / reference | Correlation r |
+|---|---|---|
+| Pb-L | 0.996 | 0.997 |
+| Cu-K | 1.014 | 1.000 |
+| Ca-K | 1.039 | 0.996 |
+| Fe-K | 0.878 | 0.997 |
+| Ti-K | 0.913 | 0.995 |
+| Zn-K | 0.478 | 0.987 |
+| Hg-L | 0.151 | 0.912 |
+| Au-L | 0.069 | 0.853 |
+| Bi-L | 0.009 | 0.254 |
+
+Strong lines agree. For weak lines the CNN gives 0 in most pixels, where the reference
+has a few to a few tens of counts.
+
+### 3. Where the weak reference values come from
+
+- **The reference maps are PyMca fits.** Our own PyMca fast linear fit of a 100 × 100
+  crop, with a simple configuration built from the file's energy axis, matches the
+  reference maps: correlation r ≥ 0.99 for 18 of the 29 common lines, ≥ 0.95 for 26.
+- **Much of the weak signal is leakage from strong lines.** In the pixels where the
+  CNN finds Hg-L, Au-L or Bi-L absent, the reference value follows the Pb-L map
+  (about 7 + 0.017 × Pb-L counts, r ≈ 0.7); the Pb-L term gives about 55% of it. In the
+  crop, the reference and our PyMca maps of Hg-L and Bi-L show the shape of the Pb-L
+  map, and Co-K shows the shape of the Fe-K map. The CNN maps do not.
+- On synthetic spectra with exact labels at the same counts, the same simple PyMca
+  configuration gives about twice the true Hg-L counts in a lead-white layer, while the
+  CNN is within a few percent.
+
+So the CNN removes the cross-talk false positives that the paper describes (Section 1
+shows the price: weak real signals below a few tens of counts are lost too). A better
+PyMca configuration (attenuators, matrix, pile-up) would reduce the leakage; we have not
+tried it.
+
+### 4. Speed
+
+`Vergine_1024.h5`, 267,399 spectra. The CNN timings include reading the HDF5 file;
+the PyMca timings are on a 10,000-pixel crop and one process, without reading.
+
+| Method | Device | Spectra / s | Whole scan | 1 M spectra |
+|---|---|---|---|---|
+| CNN | Apple Silicon GPU (MPS) | 31,052 | 9 s | 32 s |
+| CNN | NVIDIA T4 (free Colab) | 21,501 | 12 s | 47 s |
+| CNN | Apple Silicon CPU, 8 threads | 459 | 10 min | 36 min |
+| PyMca fast linear fit | CPU, 1 process | 6,588 | 41 s | 3 min |
+| PyMca full fit, one pixel at a time | CPU, 1 process | 2.6 | 28.5 h | 106 h |
+
+On a GPU the CNN is about 10,000 times faster than a full per-pixel fit, and a few
+times faster than PyMca's linear batch fit. On the CPU our CNN is slower than the linear
+batch fit; we have not optimized CPU inference.
+
+### Limitations
+
+- One scan evaluated; the training is shorter than the paper's.
+- The reference maps were made with the authors' PyMca configuration, which is not
+  published; ours is simple.
+- The detection limit above is measured on synthetic spectra, whose pigment mixtures
+  differ from real paintings.
+
+## Our choices where the paper is unclear
+
+- Kernel size 5 for convolutions 2–4 (only the padding, 2, is given).
+- Step 5 says "stride 2", but the shapes need stride 1: kernel 5, stride 1, padding 2.
+- No activation after convolutions 5 and 6 or between the two dense layers, as in the
+  text (an option adds ReLU).
+- Phase 1: the first dense layer (6144 → 6144) is frozen at its initial value; phase 2
+  trains everything.
+- Scale factor in [0.05, 100], log-uniform (the distribution is not stated); labels are
+  scaled by the same factor.
+- The text says 58 outputs (38 series + 20 single lines), but table S3 lists 21 single
+  lines; we use all 59 (`lines.OUTPUT_LINES`). Kα / Kβ are the `KL` / `KM` columns of
+  the files.
+
+The code comments use the paper's step numbers (Materials and Methods, steps 1–10).
 
 ## Citation
 
