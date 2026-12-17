@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import queue
 import threading
 import time
@@ -143,6 +144,14 @@ def save_maps(path: str | Path, maps: np.ndarray, lines: list[str], meta: dict) 
             f.attrs[k] = v
 
 
+def device_name(dev: torch.device | str) -> str:
+    """Readable name of the device, e.g. "cuda (Tesla T4)", for the speed table."""
+    dev = torch.device(dev)
+    if dev.type == "cuda":
+        return f"cuda ({torch.cuda.get_device_name(dev)})"
+    return dev.type
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Elemental maps of a whole scan with the CNN.")
     p.add_argument("--ckpt", required=True)
@@ -163,8 +172,12 @@ def main(argv: list[str] | None = None) -> None:
     print(f"{timing['n_spectra']} spectra in {timing['total_s']:.1f} s "
           f"({timing['spectra_per_s']:.0f} spectra/s; "
           f"waiting for disk {timing['read_wait_s']:.1f} s)")  # fmt: skip
-    save_maps(a.out, maps, lines, {**timing, "scan": info.path.name, "ckpt_step": ck["step"]})
-    print(f"saved {a.out}")
+    meta = {**timing, "scan": info.path.name, "ckpt_step": ck["step"], "device": device_name(dev)}
+    save_maps(a.out, maps, lines, meta)
+    # Timing also as a small text file next to the maps (kept with the other results).
+    timing_path = Path(a.out).with_name(Path(a.out).stem + "_timing.json")
+    timing_path.write_text(json.dumps(meta, indent=1) + "\n")
+    print(f"saved {a.out} and {timing_path.name}")
 
 
 if __name__ == "__main__":

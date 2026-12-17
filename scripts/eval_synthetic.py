@@ -9,6 +9,12 @@ Per line and scale factor:
 - fp_rate: among spectra where the line is absent (true == 0), the fraction with pred > 1
 - absent_mean_pred: mean prediction where the line is absent
 
+Detection limit (detect.csv), to check low-count scans such as the Raphael panels: per
+line, scale factor and bin of true counts, the fraction of spectra where the line is
+"found" (pred >= half of true). The summary prints, per line, the lowest bin from which
+at least 90% are found. The median total counts per spectrum at each scale factor are
+printed so the scale can be matched to a scan (e.g. --scales 0.02 0.04 0.1).
+
 Usage:
     uv run python scripts/eval_synthetic.py --ckpt results/step3/phase3.pt \
         --data data/raw/Rh231_*.h5 --out results/step3/eval
@@ -29,7 +35,34 @@ from maxrf_spectral_cnn.lines import display_name
 from maxrf_spectral_cnn.model import SpectralCNN
 from maxrf_spectral_cnn.train import LABEL_COLUMNS, pick_device
 
+DETECT_BINS = (2, 5, 10, 20, 40, 80, 160, 320)
+DETECT_LINES = ["Hg-L", "Au-L", "Zn-K", "Mn-K", "Fe-K", "K-K", "Co-K", "Bi-L", "Ba-L", "Cr-K"]
 PLOT_LINES = ["Pb-L", "Hg-L", "Fe-K", "Mn-K", "Cu-K", "Ca-K", "Au-L", "S-K", "Pb-L3", "Fe-KL"]
+
+
+def detection_rows(scale, lines, t, pr, bins=DETECT_BINS):
+    """Fraction of spectra with pred >= true / 2, per line and bin of true counts."""
+    rows = []
+    for j, name in enumerate(lines):
+        for lo, hi in zip(bins[:-1], bins[1:], strict=True):
+            m = (t[:, j] >= lo) & (t[:, j] < hi)
+            if m.sum() < 20:
+                continue
+            found = pr[m, j] >= 0.5 * t[m, j]
+            rows.append({"scale": scale, "line": name, "true_lo": lo, "true_hi": hi,
+                         "n": int(m.sum()), "found": float(found.mean()),
+                         "median_ratio": float(np.median(pr[m, j] / t[m, j]))})  # fmt: skip
+    return rows
+
+
+def detection_limit(rows, scale, line, level=0.9):
+    """Lowest true-count bin from which every bin has found >= level (nan if none)."""
+    r = sorted((x for x in rows if x["scale"] == scale and x["line"] == line),
+               key=lambda x: x["true_lo"])  # fmt: skip
+    for i, x in enumerate(r):
+        if all(y["found"] >= level for y in r[i:]):
+            return x["true_lo"]
+    return np.nan
 
 
 @torch.no_grad()
@@ -66,13 +99,16 @@ def main() -> None:
     print(f"validation spectra: {len(x)}")
 
     args.out.mkdir(parents=True, exist_ok=True)
-    rows, keep_for_plot = [], {}
+    rows, det_rows, keep_for_plot = [], [], {}
     for scale in args.scales:
         g = torch.Generator(device=dev).manual_seed(int(scale * 1000))
         s = torch.full((len(x),), scale, device=dev)
         xn, t = scale_and_noise(x, y[:, :-1], s, base=y[:, -1], generator=g)
         pr = predict(model, xn)
+        total = xn.sum(1).median().item()
+        print(f"scale {scale:g}: median total counts per spectrum {total:.0f}")
         t, pr = t.cpu().numpy(), pr.cpu().numpy()
+        det_rows += detection_rows(scale, lines, t, pr)
         keep_for_plot[scale] = (t, pr)
         for j, name in enumerate(lines):
             tj, pj = t[:, j], pr[:, j]
@@ -92,6 +128,19 @@ def main() -> None:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+
+    with open(args.out / "detect.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(det_rows[0]))
+        w.writeheader()
+        w.writerows(det_rows)
+
+    print("\ndetection limit (true counts from which >= 90% are found, pred >= true / 2)")
+    names = [n for n in DETECT_LINES if n in lines]
+    print(f"{'scale':>6} " + " ".join(f"{n:>6}" for n in names))
+    for scale in args.scales:
+        lim = [detection_limit(det_rows, scale, n) for n in names]
+        print(f"{scale:6g} " + " ".join(f"{v:6g}" for v in lim))
+    print()
 
     head = ("scale", "rel err (median of lines)", "FP rate (median)", "FP max (line)")
     print(f"{head[0]:>6} {head[1]:>26} {head[2]:>17} {head[3]:>22}")
@@ -130,7 +179,7 @@ def main() -> None:
                 ax.set_xlabel("true + 0.1", fontsize=7)
     fig.tight_layout()
     fig.savefig(args.out / "scatter.png", dpi=110)
-    print(f"saved {args.out / 'metrics.csv'} and {args.out / 'scatter.png'}")
+    print(f"saved metrics.csv, detect.csv and scatter.png in {args.out}")
 
 
 if __name__ == "__main__":
