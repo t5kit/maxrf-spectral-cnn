@@ -53,6 +53,7 @@ The datasets are not included in this repository. Download them from Zenodo into
 | Elemental maps of a scan | `uv run python -m maxrf_spectral_cnn.infer --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --out results/step4/Vergine/maps.h5` |
 | Compare with the file's reference maps | `uv run python scripts/compare_reference.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --out results/step4/Vergine` |
 | Cross-talk in the reference maps | `uv run python scripts/crosstalk.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --out results/step5/Vergine` |
+| Score PyMca configurations on synthetic spectra | `uv run python scripts/pymca_tune.py --all-peaks --data data/raw/Rh231_lead_white_1_1024.h5 --names-from data/raw/Vergine_1024.h5 --ckpt results/step3/phase3.pt --out results/step5/tune` |
 | Our own PyMca fit of a crop | `uv run python scripts/pymca_crop.py --scan data/raw/Vergine_1024.h5 --maps results/step4/Vergine/maps.h5 --rows 110 210 --cols 200 300 --out results/step5/Vergine_crop` |
 | Speed table | `uv run python -m maxrf_spectral_cnn.bench --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --devices cpu mps --pymca-rows 110 210 --pymca-cols 200 300 --out results/step6` |
 
@@ -128,10 +129,31 @@ has a few to a few tens of counts.
   configuration gives about twice the true Hg-L counts in a lead-white layer, while the
   CNN is within a few percent.
 
-So the CNN removes the cross-talk false positives that the paper describes (Section 1
-shows the price: weak real signals below a few tens of counts are lost too). A better
-PyMca configuration (attenuators, matrix, pile-up) would reduce the leakage; we have not
-tried it.
+**Does a better PyMca configuration remove the leakage?** We added, one at a time, a
+lead-white matrix, air and detector window, the Rh tube spectrum, pile-up and peak
+tails (`pymca.Setup`, scored with `scripts/pymca_tune.py`; the tube voltage, air path
+and detector values are our guesses: 50 kV, 1 cm, 12 µm Be, 0.5 mm Si), and also fitted every
+element of the synthetic model (with only the reference's elements, As-K under Pb-Lα
+is fitted as Pb-L). On held-out synthetic lead-white spectra at about 1,000 counts, mean
+prediction where the line is absent (true < 1 count):
+
+| | Hg-L | Au-L | Bi-L | Mn-K | Co-K |
+|---|---|---|---|---|---|
+| PyMca, simple configuration | 21.8 | 12.5 | 9.6 | 3.0 | 3.8 |
+| PyMca, all elements, simple | 9.9 | 10.8 | 11.1 | 3.0 | 3.8 |
+| PyMca, all elements, full configuration | 5.2 | 6.7 | 6.8 | 1.6 | 2.3 |
+| CNN | 0.04 | 0.02 | 0.04 | 0.13 | 0.16 |
+
+On the `Vergine` crop, the full configuration fits the sum spectrum much better
+(χ² 1075 → 163) and halves the Hg-L counts where the CNN finds Hg absent (27 → 12 on
+average); Au-L drops by a third (23 → 15) and Bi-L does not drop (21 → 22).
+
+So a careful PyMca configuration reduces the leakage but does not remove it: at these
+counts a linear fit still gives a few counts to absent lines, and (we think) the fixed
+line ratios of a family cannot follow the varying stratigraphy of a painting. The CNN gives almost
+none (Section 1 shows the price: weak real signals below a few tens of counts are lost
+too). We do not know the authors' PyMca configuration; `scripts/pymca_crop.py --cfg`
+scores any `.cfg` file.
 
 ### 4. Speed
 
@@ -154,7 +176,7 @@ batch fit; we have not optimized CPU inference.
 
 - One scan evaluated; the training is shorter than the paper's.
 - The reference maps were made with the authors' PyMca configuration, which is not
-  published; ours is simple.
+  published; ours is built from the file and from guessed setup values.
 - The detection limit above is measured on synthetic spectra, whose pigment mixtures
   differ from real paintings.
 
