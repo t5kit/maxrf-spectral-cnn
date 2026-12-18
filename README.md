@@ -12,7 +12,8 @@ been published; if it is, prefer it.
 
 **Status: research code.** The whole pipeline runs (training, inference over a scan,
 comparison with PyMca, speed). It has been evaluated on the authors' held-out synthetic
-spectra and on one painting scan (`Vergine_1024.h5`). The results below are ours, not
+spectra and on three painting scans (`Vergine`, `Vergine_Detail`, `EternoA`). The
+results below are ours, not
 the paper's, and the training was shorter than in the paper.
 
 ## What it does
@@ -96,35 +97,54 @@ Below a few tens of counts the CNN tends to answer 0. This is what an L1 loss do
 avoids false positives, and it also misses weak real signals. The limit depends on the
 line's share of the whole spectrum, not only on its counts.
 
-### 2. A painting scan: `Vergine_1024.h5` against the file's reference maps
+### 2. Painting scans against the files' reference maps
 
-407 × 657 pixels, about 1,000–1,400 counts per pixel.
-
-| Line | Sum CNN / reference | Correlation r |
+| Scan | Pixels | Counts per pixel (median) |
 |---|---|---|
-| Pb-L | 0.996 | 0.997 |
-| Cu-K | 1.014 | 1.000 |
-| Ca-K | 1.039 | 0.996 |
-| Fe-K | 0.878 | 0.997 |
-| Ti-K | 0.913 | 0.995 |
-| Zn-K | 0.478 | 0.987 |
-| Hg-L | 0.151 | 0.912 |
-| Au-L | 0.069 | 0.853 |
-| Bi-L | 0.009 | 0.254 |
+| `Vergine_1024.h5` (whole panel) | 407 × 657 | about 1,200 |
+| `Vergine_Detail_1024.h5` (detail) | 660 × 560 | about 3,850 |
+| `EternoA_1024.h5` | 360 × 859 | about 840 |
 
-Strong lines agree. For weak lines the CNN gives 0 in most pixels, where the reference
-has a few to a few tens of counts.
+Sum of the CNN map / sum of the reference map, and correlation r over all pixels:
+
+| Line | `Vergine` | `Vergine_Detail` | `EternoA` |
+|---|---|---|---|
+| Pb-L | 1.00 / 0.997 | 0.93 / 0.982 | 0.98 / 0.988 |
+| Cu-K | 1.01 / 1.000 | 0.89 / 1.000 | 0.93 / 0.999 |
+| Ca-K | 1.04 / 0.996 | 0.96 / 0.996 | 1.03 / 0.992 |
+| Fe-K | 0.88 / 0.997 | 0.92 / 0.996 | 0.81 / 0.998 |
+| Zn-K | 0.48 / 0.987 | 0.68 / 0.964 | 0.41 / 0.974 |
+| Hg-L | 0.15 / 0.912 | 0.00 / 0.147 | 0.30 / 0.922 |
+| Au-L | 0.07 / 0.853 | 0.00 / 0.076 | 0.03 / 0.790 |
+| Co-K | 0.14 / 0.942 | 0.01 / 0.079 | 0.06 / 0.716 |
+
+- Strong lines agree in all three scans (r ≥ 0.98). In `Vergine_Detail` the CNN gives
+  7–11% less than the reference for Pb-L, Cu-K and Fe-K; this detail scan was measured
+  at a finer step, and its setup may differ from the one the training spectra model.
+- For weak lines the CNN gives 0 in most pixels, where the reference has a few to a few
+  tens of counts. In `EternoA` the CNN does find Hg-L in about a third of the pixels
+  (r 0.92 with the reference), probably real vermilion areas.
+- **Pb-M in the `Vergine_Detail` reference.** The reference Pb-M map is almost empty
+  (0.8 counts per pixel on average), while its S-K (34) and Bi-M (57) maps have the
+  shape of the CNN's Pb-M map (r 0.91 and 0.72). The fit gave the 2.3–2.4 keV
+  intensity to S-K and Bi-M instead of Pb-M: the S-K / Pb-M confusion the paper
+  describes.
+- **Sn-K in the `Vergine_Detail` reference** is about 35,000 per pixel, ten times the
+  total counts of the spectrum; it is not a net peak area, and we leave it out.
 
 ### 3. Where the weak reference values come from
 
 - **The reference maps are PyMca fits.** Our own PyMca fast linear fit of a 100 × 100
   crop, with a simple configuration built from the file's energy axis, matches the
   reference maps: correlation r ≥ 0.99 for 18 of the 29 common lines, ≥ 0.95 for 26.
-- **Much of the weak signal is leakage from strong lines.** In the pixels where the
-  CNN finds Hg-L, Au-L or Bi-L absent, the reference value follows the Pb-L map
-  (about 7 + 0.017 × Pb-L counts, r ≈ 0.7); the Pb-L term gives about 55% of it. In the
-  crop, the reference and our PyMca maps of Hg-L and Bi-L show the shape of the Pb-L
+- **Much of the weak signal is leakage from strong lines.** In `Vergine`, in the
+  pixels where the CNN finds Hg-L, Au-L or Bi-L absent, the reference value follows the
+  Pb-L map (about 7 + 0.017 × Pb-L counts, r ≈ 0.7); the Pb-L term gives about 55% of
+  it. In the crop, the reference and our PyMca maps of Hg-L and Bi-L show the shape of the Pb-L
   map, and Co-K shows the shape of the Fe-K map. The CNN maps do not.
+  In the other two scans the link is weaker: on the pixels where the CNN finds Hg-L
+  absent, the reference Hg-L follows Pb-L with r 0.55 in `EternoA` and 0.29 in
+  `Vergine_Detail`, where the weak reference values look more like noise.
 - On synthetic spectra with exact labels at the same counts, the same simple PyMca
   configuration gives about twice the true Hg-L counts in a lead-white layer, while the
   CNN is within a few percent.
@@ -174,7 +194,8 @@ batch fit; we have not optimized CPU inference.
 
 ### Limitations
 
-- One scan evaluated; the training is shorter than the paper's.
+- Three scans evaluated (`Schiele_1024.h5` and the other `Eterno*` files not yet); the
+  training is shorter than the paper's.
 - The reference maps were made with the authors' PyMca configuration, which is not
   published; ours is built from the file and from guessed setup values.
 - The detection limit above is measured on synthetic spectra, whose pigment mixtures
