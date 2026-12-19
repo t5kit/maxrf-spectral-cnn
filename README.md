@@ -138,8 +138,22 @@ gives less than 1 count of Hg-L.
   total counts of the spectrum; it is not a net peak area, and we leave it out.
 - **Cu-K in `Schiele`** (a zinc-rich painting, another reference configuration): the CNN
   gives a quarter of the reference and 0 in 75% of the pixels, where the reference shows
-  low Cu over a wide area. We have not found out whether the CNN misses weak real Cu or
-  the reference has leakage.
+  about 20–27 counts of Cu. We summed the spectra of groups of pixels (enough counts to
+  see a weak peak) and fitted the 7.2–9.3 keV region with a linear background and
+  Gaussian peaks for Cu-K, Zn-Kα and Ni-Kα (a simple fit, not PyMca):
+
+  | Pixels (by CNN Cu-K, counts) | CNN | Simple fit of the summed spectra | Reference |
+  |---|---|---|---|
+  | < 1 (3 groups by Zn) | 0 | 0.6 / 1.1 / 2.3 | 20 / 22 / 27 |
+  | 5–20 | 12 | 26 | 51 |
+  | 20–60 | 37 | 44 | 70 |
+  | > 60 | 95 | 88 | 119 |
+
+  The reference is about 20–25 counts higher than the spectra everywhere, so most of
+  its weak Cu is not Cu. The CNN, on the other hand, gives about half of the fitted Cu
+  at 10–30 counts: the low-count behaviour of Section 1. The 1–2 counts left in the
+  "absent" pixels grow with Zn (trace Cu in the zinc white, or the tail of the Zn
+  peak).
 
 ### 3. Where the weak reference values come from
 
