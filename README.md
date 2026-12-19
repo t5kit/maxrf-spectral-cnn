@@ -62,7 +62,8 @@ Each script explains its options and metrics with `-h`. Training and whole-scan
 inference on a free Google Colab GPU: `notebooks/train_colab.ipynb` and
 `notebooks/infer_colab.ipynb` (pack the code with `scripts/make_colab_zip.sh`);
 `notebooks/evaluate_scans_colab.ipynb` downloads several scans one after the other and
-runs the maps, the comparison and the cross-talk check on each.
+runs the maps, the comparison and the cross-talk check on each;
+`notebooks/finetune_colab.ipynb` runs the low-count fine-tuning of Section 5.
 
 ## Results
 
@@ -202,6 +203,39 @@ batch fit; we have not optimized CPU inference.
 
 On the T4, the other scans run at about 22,500 spectra per second; the largest,
 `EternoVoltoA` (602,040 spectra), takes 27 s.
+
+### 5. Fine-tuning at low counts (our experiment, not in the paper)
+
+The painting scans have about 800–4,000 counts per spectrum, at the low end of the
+training range. Starting from the model above, we trained phase 3 for 20,000 more steps
+with the scale factor in [0.01, 1] (about 260 to 26,000 counts), once with the paper's
+L1 loss (A) and once with a squared error divided by the scale factor (B, which predicts
+the mean instead of the median). Options of `train.py`: `--init`, `--scale-range`,
+`--loss`.
+
+Held-out synthetic spectra at scale 0.04 (about 1,000 counts):
+
+| | Start | A (L1) | B (squared error) |
+|---|---|---|---|
+| Hg-L found, 20–40 true counts | 49% | 68% | 69% |
+| Co-K found, 20–40 true counts | 83% | 93% | 90% |
+| Hg-L absent, prediction > 1 count | 0.7% | 0.3% | 2.2% |
+| Co-K absent, prediction > 1 count | 4.0% | 2.8% | 13.0% |
+| Relative error, median over lines | 8.0% | 6.7% | 7.5% |
+| Same at scale 10 (about 260,000 counts) | 2.4% | 4.3% | – |
+
+("Found": prediction at least half of the true counts. The start model's numbers differ
+a little from Section 1: another draw of spectra and noise.)
+
+- More low-count training (A) finds more weak lines **and** gives fewer false
+  positives, at the cost of accuracy at high counts, which it no longer sees.
+- The squared error (B) finds about as much as A, with several times more false
+  positives. The L1 loss is the better choice.
+- On the painting scans, A changes little: strong lines are the same, and the weak
+  lines grow only a bit (Hg-L sum CNN / reference: 0.15 → 0.18 on `Vergine`,
+  0.30 → 0.35 on `EternoA`). The CNN stays far below the reference for weak lines,
+  which supports Section 3: most of the weak reference values are leakage, not
+  signal the CNN misses.
 
 ### Limitations
 

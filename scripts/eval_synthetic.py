@@ -159,7 +159,10 @@ def main() -> None:
 
     names = [n for n in PLOT_LINES if n in lines]
     fig, axes = plt.subplots(
-        len(args.scales), len(names), figsize=(2.2 * len(names), 2.2 * len(args.scales))
+        len(args.scales),
+        len(names),
+        figsize=(2.2 * len(names), 2.2 * len(args.scales)),
+        squeeze=False,
     )
     for i, scale in enumerate(args.scales):
         t, pr = keep_for_plot[scale]

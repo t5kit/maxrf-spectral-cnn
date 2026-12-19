@@ -6,6 +6,12 @@ Usage (local or Colab):
 Runs resume from ``<out>/last.pt`` when it exists, so a run cut by a time limit (e.g. a
 Colab session) continues where it stopped. Optimizer: Adam, lr 1e-4, batch 512 (paper).
 The number of steps per phase is not given in the paper: set it with ``--phase-steps``.
+
+Fine-tuning (our experiment, not in the paper): ``--init`` starts from the weights of a
+checkpoint (e.g. ``phase3.pt``) with a new optimizer; ``--phase-steps 0 0 N`` then runs
+N steps of phase 3 only. ``--scale-range`` changes the range of the scale factor (step 1)
+and ``--loss l2`` replaces the L1 loss by a squared error (predicts the mean instead of
+the median of the possible counts).
 """
 
 from __future__ import annotations
@@ -21,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .augment import sample_scale, scale_and_noise
+from .augment import SCALE_RANGE, sample_scale, scale_and_noise
 from .data import load_split
 from .lines import OUTPUT_LINES
 from .model import SpectralCNN, set_phase
@@ -39,6 +45,19 @@ def scaled_l1_loss(pred: torch.Tensor, target: torch.Tensor, scale: torch.Tensor
     return (per_spectrum / scale).mean()
 
 
+def scaled_l2_loss(pred: torch.Tensor, target: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Squared error divided by the scale factor (not in the paper).
+
+    Poisson noise makes the error variance grow like the counts, i.e. like the scale
+    factor, so dividing by it keeps spectra of all scales at similar weight.
+    """
+    per_spectrum = (pred - target).square().mean(dim=1)
+    return (per_spectrum / scale).mean()
+
+
+LOSSES = {"l1": scaled_l1_loss, "l2": scaled_l2_loss}
+
+
 @dataclass
 class TrainConfig:
     data: list[str] = field(default_factory=list)
@@ -47,6 +66,9 @@ class TrainConfig:
     batch_size: int = 512
     lr: float = 1e-4
     scale_dist: str = "loguniform"
+    scale_range: tuple[float, float] = SCALE_RANGE
+    loss: str = "l1"
+    init: str | None = None  # start from the weights of this checkpoint (fine-tuning)
     val_frac: float = 0.05
     val_max: int = 20_000  # validation spectra used during training (fixed noise)
     eval_every: int = 1000
@@ -88,7 +110,7 @@ def _fixed_validation(x, y, cfg: TrainConfig, dev: torch.device):
     xs = torch.from_numpy(x[idx]).to(dev)
     ys = torch.from_numpy(y[idx]).to(dev)
     g = torch.Generator(device=dev).manual_seed(cfg.seed + 1)
-    s = sample_scale(n, dist=cfg.scale_dist, generator=g, device=dev)
+    s = sample_scale(n, *cfg.scale_range, dist=cfg.scale_dist, generator=g, device=dev)
     xn, yn = scale_and_noise(xs, ys[:, :-1], s, base=ys[:, -1], generator=g)
     return xn, yn, s
 
@@ -136,6 +158,11 @@ def train(cfg: TrainConfig, data: dict | None = None) -> Path:
         opt.load_state_dict(ck["optim"])
         step = ck["step"]
         print(f"resumed from {last} at step {step}", flush=True)
+    elif cfg.init:
+        ck = torch.load(cfg.init, map_location=dev, weights_only=False)
+        model.load_state_dict(ck["model"])
+        print(f"weights from {cfg.init} (step {ck.get('step')})", flush=True)
+    loss_fn = LOSSES[cfg.loss]
 
     bounds = np.cumsum(cfg.phase_steps)
     total = int(bounds[-1])
@@ -168,10 +195,11 @@ def train(cfg: TrainConfig, data: dict | None = None) -> Path:
             set_phase(model, phase)
             print(f"phase {phase} from step {step}", flush=True)
         idx = torch.randint(0, len(x_tr), (cfg.batch_size,), device=dev, generator=g)
-        s = sample_scale(cfg.batch_size, dist=cfg.scale_dist, generator=g, device=dev)
+        s = sample_scale(cfg.batch_size, *cfg.scale_range, dist=cfg.scale_dist,
+                         generator=g, device=dev)  # fmt: skip
         yb = y_tr[idx]
         xb, tb = scale_and_noise(x_tr[idx], yb[:, :-1], s, base=yb[:, -1], generator=g)
-        loss = scaled_l1_loss(model(xb), tb, s)
+        loss = loss_fn(model(xb), tb, s)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -219,6 +247,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--batch-size", type=int, default=d.batch_size)
     p.add_argument("--lr", type=float, default=d.lr)
     p.add_argument("--scale-dist", choices=["loguniform", "uniform"], default=d.scale_dist)
+    p.add_argument(
+        "--scale-range", nargs=2, type=float, default=d.scale_range, metavar=("LOW", "HIGH")
+    )
+    p.add_argument("--loss", choices=sorted(LOSSES), default=d.loss)
+    p.add_argument("--init", help="checkpoint to start from (fine-tuning)")
     p.add_argument("--val-frac", type=float, default=d.val_frac)
     p.add_argument("--val-max", type=int, default=d.val_max)
     p.add_argument("--eval-every", type=int, default=d.eval_every)
@@ -229,7 +262,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--stop-after-minutes", type=float)
     p.add_argument("--stop-at-step", type=int)
     a = p.parse_args(argv)
-    cfg = TrainConfig(**{k: (tuple(v) if k == "phase_steps" else v) for k, v in vars(a).items()})
+    tuples = ("phase_steps", "scale_range")
+    cfg = TrainConfig(**{k: (tuple(v) if k in tuples else v) for k, v in vars(a).items()})
     train(cfg)
 
 

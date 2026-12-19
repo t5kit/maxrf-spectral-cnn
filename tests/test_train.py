@@ -81,3 +81,22 @@ def test_train_phases_and_resume(tmp_path):
     steps = [int(r["step"]) for r in rows]
     assert steps == sorted(steps) and steps[-1] == 12 and 6 in steps
     assert {r["phase"] for r in rows} == {"1", "2", "3"}
+
+
+def test_finetune_from_checkpoint(tmp_path):
+    data = _toy_data()
+    train(_cfg(tmp_path / "base"), data)
+    init = tmp_path / "base" / "phase3.pt"
+    start = torch.load(init, weights_only=False)["model"]
+    # Phase 3 only, from the base weights, with the L2 loss and a narrow scale range;
+    # a tiny learning rate keeps the weights next to the starting ones.
+    train(_cfg(tmp_path / "ft", phase_steps=(0, 0, 3), init=str(init), lr=1e-12,
+               loss="l2", scale_range=(0.01, 1.0)), data)  # fmt: skip
+    ck = torch.load(tmp_path / "ft" / "last.pt", weights_only=False)
+    assert ck["step"] == 3 and ck["config"]["loss"] == "l2"
+    assert tuple(ck["config"]["scale_range"]) == (0.01, 1.0)
+    assert (tmp_path / "ft" / "phase3.pt").exists()
+    for k, v in start.items():
+        assert torch.allclose(v, ck["model"][k], atol=1e-6), k
+    rows = list(csv.DictReader(open(tmp_path / "ft" / "log.csv")))
+    assert {r["phase"] for r in rows} == {"3"}
