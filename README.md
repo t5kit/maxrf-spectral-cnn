@@ -1,5 +1,7 @@
 # maxrf-spectral-cnn
 
+![maxrf-spectral-cnn: CNN elemental maps of a Raphael panel (red Hg-L, green Cu-K, blue Pb-L)](docs/images/banner.png)
+
 Unofficial PyTorch implementation of
 
 > Zdenek Preisler, Rosario Andolina, Andrea Busacca, Claudia Caliri, Costanza Miliani,
@@ -56,6 +58,7 @@ The datasets are not included in this repository. Download them from Zenodo into
 | Cross-talk in the reference maps | `uv run python scripts/crosstalk.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --out results/step5/Vergine` |
 | Score PyMca configurations on synthetic spectra | `uv run python scripts/pymca_tune.py --all-peaks --data data/raw/Rh231_lead_white_1_1024.h5 --names-from data/raw/Vergine_1024.h5 --ckpt results/step3/phase3.pt --out results/step5/tune` |
 | Our own PyMca fit of a crop | `uv run python scripts/pymca_crop.py --scan data/raw/Vergine_1024.h5 --maps results/step4/Vergine/maps.h5 --rows 110 210 --cols 200 300 --out results/step5/Vergine_crop` |
+| README figures | `uv run python scripts/make_figures.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --bench results/step6/bench.csv --out docs/images` |
 | Speed table | `uv run python -m maxrf_spectral_cnn.bench --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --devices cpu cpu-conv1d mps --pymca-rows 110 210 --pymca-cols 200 300 --out results/step6` |
 
 Each script explains its options and metrics with `-h`. Training and whole-scan
@@ -119,6 +122,12 @@ gives less than 1 count of Hg-L.
 | `Schiele` | 537 × 829 | 0.96 / 0.993 | 0.27 / 0.922 | 1.00 / 0.999 | 1.07 / 0.998 | 1.05 / 1.000 | 0.42 / 0.969 | 54% |
 
 (`Schiele`: Ca-K is the Ca-Kα column, `Ca-KL`, of its reference.)
+
+![CNN and reference maps of Vergine_1024.h5 for Pb-L, Cu-K, Hg-L and Au-L](docs/images/maps.png)
+
+Strong lines (Pb-L, Cu-K) look the same. For Hg-L and Au-L the reference has a grainy
+background over the whole panel, with the shape of the Pb-L map; the CNN map is zero
+there and keeps only the vermilion and gilded areas.
 
 - Strong lines agree in every scan (Pb-L within 7%, r ≥ 0.98).
 - For weak lines the CNN gives 0 in most pixels, where the reference has a few to a few
@@ -211,6 +220,8 @@ the PyMca timings are on a 10,000-pixel crop and one process, without reading.
 | CNN, PyTorch `Conv1d` | Apple Silicon CPU, 8 threads | 429 | 10 min | 39 min |
 | PyMca fast linear fit | CPU, 1 process | 6,399 | 42 s | 3 min |
 | PyMca full fit, one pixel at a time | CPU, 1 process | 2.5 | 29.2 h | 109 h |
+
+![Spectra per second of the CNN and of PyMca, log scale](docs/images/speed.png)
 
 On a GPU the CNN is about 10,000 times faster than a full per-pixel fit, and a few
 times faster than PyMca's linear batch fit.
@@ -305,3 +316,6 @@ If you use this code, please cite the original paper:
 
 Code: MIT. The datasets on Zenodo are CC BY 4.0 by their authors. The paper is CC BY-NC
 4.0; this repository does not copy its text or figures.
+
+The images in `docs/images/` are our own figures (MIT). The maps in them are computed
+from the authors' scans (Preisler et al., Zenodo 12583799, CC BY 4.0).
