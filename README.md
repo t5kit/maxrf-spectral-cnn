@@ -56,7 +56,7 @@ The datasets are not included in this repository. Download them from Zenodo into
 | Cross-talk in the reference maps | `uv run python scripts/crosstalk.py --maps results/step4/Vergine/maps.h5 --scan data/raw/Vergine_1024.h5 --out results/step5/Vergine` |
 | Score PyMca configurations on synthetic spectra | `uv run python scripts/pymca_tune.py --all-peaks --data data/raw/Rh231_lead_white_1_1024.h5 --names-from data/raw/Vergine_1024.h5 --ckpt results/step3/phase3.pt --out results/step5/tune` |
 | Our own PyMca fit of a crop | `uv run python scripts/pymca_crop.py --scan data/raw/Vergine_1024.h5 --maps results/step4/Vergine/maps.h5 --rows 110 210 --cols 200 300 --out results/step5/Vergine_crop` |
-| Speed table | `uv run python -m maxrf_spectral_cnn.bench --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --devices cpu mps --pymca-rows 110 210 --pymca-cols 200 300 --out results/step6` |
+| Speed table | `uv run python -m maxrf_spectral_cnn.bench --ckpt results/step3/phase3.pt --scan data/raw/Vergine_1024.h5 --devices cpu cpu-conv1d mps --pymca-rows 110 210 --pymca-cols 200 300 --out results/step6` |
 
 Each script explains its options and metrics with `-h`. Training and whole-scan
 inference on a free Google Colab GPU: `notebooks/train_colab.ipynb` and
@@ -191,15 +191,23 @@ the PyMca timings are on a 10,000-pixel crop and one process, without reading.
 
 | Method | Device | Spectra / s | Whole scan | 1 M spectra |
 |---|---|---|---|---|
-| CNN | Apple Silicon GPU (MPS) | 31,052 | 9 s | 32 s |
+| CNN | Apple Silicon GPU (MPS) | 30,310 | 9 s | 33 s |
 | CNN | NVIDIA T4 (free Colab) | 21,501 | 12 s | 47 s |
-| CNN | Apple Silicon CPU, 8 threads | 459 | 10 min | 36 min |
-| PyMca fast linear fit | CPU, 1 process | 6,588 | 41 s | 3 min |
-| PyMca full fit, one pixel at a time | CPU, 1 process | 2.6 | 28.5 h | 106 h |
+| CNN, matrix products (`MatmulCNN`) | Apple Silicon CPU, 8 threads | 7,238 | 37 s | 2 min |
+| CNN, PyTorch `Conv1d` | Apple Silicon CPU, 8 threads | 429 | 10 min | 39 min |
+| PyMca fast linear fit | CPU, 1 process | 6,399 | 42 s | 3 min |
+| PyMca full fit, one pixel at a time | CPU, 1 process | 2.5 | 29.2 h | 109 h |
 
 On a GPU the CNN is about 10,000 times faster than a full per-pixel fit, and a few
-times faster than PyMca's linear batch fit. On the CPU our CNN is slower than the linear
-batch fit; we have not optimized CPU inference.
+times faster than PyMca's linear batch fit.
+
+On the CPU, PyTorch's `Conv1d` is slow in the macOS build we use (no oneDNN). For
+inference on the CPU, `infer.py` therefore computes the same network with matrix
+products (`model.MatmulCNN`: each convolution becomes one product of the input patches
+with the reshaped kernel, which runs in Apple's Accelerate library). Same weights, same
+results (maps within 4 × 10⁻⁶ of the GPU maps), 17 times faster; `--conv1d` switches
+back. On other CPUs (e.g. x86 with oneDNN) `Conv1d` may be the faster one; we have not
+measured that.
 
 On the T4, the other scans run at about 22,500 spectra per second; the largest,
 `EternoVoltoA` (602,040 spectra), takes 27 s.

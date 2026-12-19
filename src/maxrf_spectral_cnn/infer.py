@@ -29,7 +29,7 @@ import h5py
 import numpy as np
 import torch
 
-from .model import SpectralCNN
+from .model import MatmulCNN, SpectralCNN
 from .train import pick_device
 
 
@@ -61,13 +61,20 @@ def read_reference(path: str | Path, names: list[str]) -> np.ndarray:
     return ref[..., idx].astype(np.float32)
 
 
-def load_model(ckpt_path: str | Path, device: torch.device | str = "cpu"):
-    """Model from a training checkpoint; Softplus on if the checkpoint is from phase 3."""
+def load_model(ckpt_path: str | Path, device: torch.device | str = "cpu", matmul: bool = True):
+    """Model from a training checkpoint; Softplus on if the checkpoint is from phase 3.
+
+    On the CPU the network is computed with matrix products (``MatmulCNN``, same results,
+    much faster than ``Conv1d`` on Apple Silicon) unless ``matmul=False``.
+    """
+    device = torch.device(device)
     ck = torch.load(ckpt_path, map_location=device, weights_only=False)
     cfg, lines = ck["config"], ck["output_lines"]
     model = SpectralCNN(n_out=len(lines), extra_relu=cfg["extra_relu"])
     model.load_state_dict(ck["model"])
     model.softplus = ck["step"] > sum(cfg["phase_steps"][:2])
+    if matmul and device.type == "cpu":
+        model = MatmulCNN(model)
     return model.to(device).eval(), list(lines), ck
 
 
@@ -101,7 +108,7 @@ def predict_cube(
     rows, cols, _ = info.shape
     if rows_per_block is None:  # about 64 MB of float64 per block
         rows_per_block = max(1, (64 << 20) // (cols * info.shape[2] * 8))
-    n_out = model.fc2.out_features
+    n_out = model.n_out
     maps = np.empty((rows, cols, n_out), dtype=np.float32)
 
     q: queue.Queue = queue.Queue(maxsize=2)
@@ -159,10 +166,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", required=True, help="output HDF5 with the maps")
     p.add_argument("--device", default="auto")
     p.add_argument("--batch-size", type=int, default=8192)
+    p.add_argument(
+        "--conv1d",
+        action="store_true",
+        help="on the CPU, use PyTorch Conv1d instead of matrix products (slower)",
+    )
     a = p.parse_args(argv)
 
     dev = pick_device(a.device)
-    model, lines, ck = load_model(a.ckpt, dev)
+    model, lines, ck = load_model(a.ckpt, dev, matmul=not a.conv1d)
     info = read_scan_info(a.scan)
     print(f"{info.path.name}: {info.shape[0]} x {info.shape[1]} pixels, device {dev}, "
           f"checkpoint step {ck['step']}, softplus {model.softplus}", flush=True)  # fmt: skip

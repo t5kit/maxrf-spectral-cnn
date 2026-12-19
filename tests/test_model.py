@@ -3,7 +3,7 @@ import torch
 
 from maxrf_spectral_cnn.augment import sample_scale, scale_and_noise
 from maxrf_spectral_cnn.lines import OUTPUT_LINES
-from maxrf_spectral_cnn.model import SpectralCNN, set_phase
+from maxrf_spectral_cnn.model import MatmulCNN, SpectralCNN, set_phase
 from maxrf_spectral_cnn.train import scaled_l1_loss
 
 
@@ -108,3 +108,19 @@ def test_scaled_l1_loss():
     scale = torch.tensor([100.0, 1.0])
     # Same relative error -> same contribution: (10/100 + 0.1/1) / 2 = 0.1
     torch.testing.assert_close(scaled_l1_loss(pred, target, scale), torch.tensor(0.1))
+
+
+@pytest.mark.parametrize("extra_relu", [False, True])
+@pytest.mark.parametrize("softplus", [False, True])
+def test_matmul_cnn_matches_conv1d(extra_relu, softplus):
+    torch.manual_seed(1)
+    m = SpectralCNN(extra_relu=extra_relu, softplus=softplus).double().eval()
+    fast = MatmulCNN(m, chunk=3)  # several chunks
+    x = torch.poisson(torch.rand(7, 1024, dtype=torch.float64) * 5)
+    with torch.no_grad():
+        want = m(x)
+    got = fast(x)
+    assert got.shape == want.shape == (7, 59)
+    assert torch.allclose(got, want, rtol=1e-9, atol=1e-9)
+    assert torch.allclose(fast(x.unsqueeze(1)), want, rtol=1e-9, atol=1e-9)
+    assert fast.n_out == m.n_out == 59

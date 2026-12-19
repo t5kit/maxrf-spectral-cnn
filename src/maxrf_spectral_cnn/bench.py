@@ -60,8 +60,10 @@ def model_only(model, dev: torch.device, n_channels: int, batch_size: int,
 
 
 def bench_cnn(ckpt: str, scan: str, device: str, batch_size: int) -> dict:
-    dev = torch.device(device)
-    model, _, _ = load_model(ckpt, dev)
+    """``device``: cpu, mps, cuda, or cpu-conv1d (CPU with PyTorch Conv1d, not MatmulCNN)."""
+    conv1d = device == "cpu-conv1d"
+    dev = torch.device("cpu" if conv1d else device)
+    model, _, _ = load_model(ckpt, dev, matmul=not conv1d)
     info = read_scan_info(scan)
     model(torch.zeros(8, info.shape[2], device=dev))  # warm-up
     _, timing = predict_cube(model, scan, dev, batch_size)
@@ -72,7 +74,8 @@ def bench_cnn(ckpt: str, scan: str, device: str, batch_size: int) -> dict:
         "model_only_spectra_per_s": model_only(model, dev, info.shape[2], batch_size),
         "read_wait_s": timing["read_wait_s"],
         "n_spectra": timing["n_spectra"],
-        "note": f"whole scan, batch {batch_size}, threads {torch.get_num_threads()}",
+        "note": f"whole scan, batch {batch_size}, threads {torch.get_num_threads()}, "
+        f"{type(model).__name__}",
     }
 
 
@@ -110,7 +113,12 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ckpt", required=True)
     p.add_argument("--scan", required=True)
-    p.add_argument("--devices", nargs="+", default=["cpu"])
+    p.add_argument(
+        "--devices",
+        nargs="+",
+        default=["cpu"],
+        help="cpu, mps, cuda; cpu-conv1d = CPU with PyTorch Conv1d",
+    )
     p.add_argument("--batch-size", type=int, default=8192)
     p.add_argument("--pymca-rows", type=int, nargs=2)
     p.add_argument("--pymca-cols", type=int, nargs=2)
