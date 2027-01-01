@@ -12,6 +12,11 @@ checkpoint (e.g. ``phase3.pt``) with a new optimizer; ``--phase-steps 0 0 N`` th
 N steps of phase 3 only. ``--scale-range`` changes the range of the scale factor (step 1)
 and ``--loss l2`` replaces the L1 loss by a squared error (predicts the mean instead of
 the median of the possible counts).
+
+Detector variation (our experiment): ``--jitter-offset-ev``, ``--jitter-gain`` and
+``--jitter-fwhm-ev`` move and widen the peaks of each training spectrum at random
+(``augment.distort``; labels unchanged), so that the network tolerates a scan whose energy
+calibration or resolution differs a little from the simulated detector.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .augment import SCALE_RANGE, sample_scale, scale_and_noise
+from .augment import SCALE_RANGE, distort, sample_distortion, sample_scale, scale_and_noise
 from .data import load_split
 from .lines import OUTPUT_LINES
 from .model import SpectralCNN, set_phase
@@ -69,6 +74,10 @@ class TrainConfig:
     scale_range: tuple[float, float] = SCALE_RANGE
     loss: str = "l1"
     init: str | None = None  # start from the weights of this checkpoint (fine-tuning)
+    jitter_offset_ev: float = 0.0  # detector variation: offset uniform in ± this
+    jitter_gain: float = 0.0  # gain uniform in 1 ± this
+    jitter_fwhm_ev: float = 0.0  # extra FWHM (at Fe Kα) uniform in [0, this]
+    jitter_frac: float = 1.0  # share of the spectra that are distorted
     val_frac: float = 0.05
     val_max: int = 20_000  # validation spectra used during training (fixed noise)
     eval_every: int = 1000
@@ -103,14 +112,28 @@ def _save(obj: dict, path: Path) -> None:
     os.replace(tmp, path)  # never leave a half-written checkpoint
 
 
-def _fixed_validation(x, y, cfg: TrainConfig, dev: torch.device):
-    """Validation batch with fixed scale factors and fixed Poisson noise."""
+def _jitter_on(cfg: TrainConfig) -> bool:
+    return bool(cfg.jitter_offset_ev or cfg.jitter_gain or cfg.jitter_fwhm_ev)
+
+
+def _jitter(x: torch.Tensor, cfg: TrainConfig, g: torch.Generator) -> torch.Tensor:
+    off, gain, fw = sample_distortion(len(x), cfg.jitter_offset_ev, cfg.jitter_gain,
+                                      cfg.jitter_fwhm_ev, cfg.jitter_frac, generator=g,
+                                      device=x.device)  # fmt: skip
+    return distort(x, off, gain, fw)
+
+
+def _fixed_validation(x, y, cfg: TrainConfig, dev: torch.device, jitter: bool = False):
+    """Validation batch with fixed scale factors and fixed Poisson noise (and, with
+    ``jitter``, fixed detector variation)."""
     n = min(len(x), cfg.val_max)
     idx = np.sort(np.random.default_rng(cfg.seed).permutation(len(x))[:n])
     xs = torch.from_numpy(x[idx]).to(dev)
     ys = torch.from_numpy(y[idx]).to(dev)
     g = torch.Generator(device=dev).manual_seed(cfg.seed + 1)
     s = sample_scale(n, *cfg.scale_range, dist=cfg.scale_dist, generator=g, device=dev)
+    if jitter:
+        xs = _jitter(xs, cfg, g)
     xn, yn = scale_and_noise(xs, ys[:, :-1], s, base=ys[:, -1], generator=g)
     return xn, yn, s
 
@@ -142,6 +165,7 @@ def train(cfg: TrainConfig, data: dict | None = None) -> Path:
     print(f"data: {len(x_tr)} train, {len(data['val'][0])} val spectra "
           f"({time.time() - t_load:.0f} s); device {dev}", flush=True)  # fmt: skip
     val = _fixed_validation(*data["val"], cfg, dev)
+    val_j = _fixed_validation(*data["val"], cfg, dev, jitter=True) if _jitter_on(cfg) else None
     x_tr = torch.from_numpy(x_tr).to(dev)
     y_tr = torch.from_numpy(y_tr).to(dev)
 
@@ -180,7 +204,8 @@ def train(cfg: TrainConfig, data: dict | None = None) -> Path:
     log = open(log_path, "a", newline="")
     writer = csv.writer(log)
     if new_log:
-        writer.writerow(["step", "phase", "train_loss", "val_loss", "spectra_per_s", "elapsed_s"])
+        writer.writerow(["step", "phase", "train_loss", "val_loss", "spectra_per_s", "elapsed_s",
+                         "val_loss_jitter"])  # fmt: skip
 
     # Batch sampling: seeded from the step, so a resumed run does not repeat batches.
     g = torch.Generator(device=dev).manual_seed(cfg.seed * 1_000_003 + step)
@@ -198,7 +223,8 @@ def train(cfg: TrainConfig, data: dict | None = None) -> Path:
         s = sample_scale(cfg.batch_size, *cfg.scale_range, dist=cfg.scale_dist,
                          generator=g, device=dev)  # fmt: skip
         yb = y_tr[idx]
-        xb, tb = scale_and_noise(x_tr[idx], yb[:, :-1], s, base=yb[:, -1], generator=g)
+        xb = _jitter(x_tr[idx], cfg, g) if _jitter_on(cfg) else x_tr[idx]
+        xb, tb = scale_and_noise(xb, yb[:, :-1], s, base=yb[:, -1], generator=g)
         loss = loss_fn(model(xb), tb, s)
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -215,12 +241,14 @@ def train(cfg: TrainConfig, data: dict | None = None) -> Path:
             now = time.time()
             rate = (step - n_mark) * cfg.batch_size / max(now - t_mark, 1e-9)
             vl = _val_loss(model, val)
+            vj = _val_loss(model, val_j) if val_j is not None else float("nan")
             tl = run_loss.item() / max(run_n, 1)
             writer.writerow([step, phase, f"{tl:.5g}", f"{vl:.5g}", f"{rate:.0f}",
-                             f"{now - t0:.0f}"])  # fmt: skip
+                             f"{now - t0:.0f}", f"{vj:.5g}"])  # fmt: skip
             log.flush()
             print(f"step {step:7d}  phase {phase}  train {tl:9.4g}  val {vl:9.4g}  "
-                  f"{rate:8.0f} spectra/s", flush=True)  # fmt: skip
+                  + (f"val(jitter) {vj:9.4g}  " if val_j is not None else "")
+                  + f"{rate:8.0f} spectra/s", flush=True)  # fmt: skip
             run_loss, run_n, t_mark, n_mark = torch.zeros((), device=dev), 0, time.time(), step
         if step % cfg.ckpt_every == 0 or at_phase_end or step == end or timed_out:
             checkpoint()
@@ -252,6 +280,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--loss", choices=sorted(LOSSES), default=d.loss)
     p.add_argument("--init", help="checkpoint to start from (fine-tuning)")
+    p.add_argument("--jitter-offset-ev", type=float, default=d.jitter_offset_ev)
+    p.add_argument("--jitter-gain", type=float, default=d.jitter_gain)
+    p.add_argument("--jitter-fwhm-ev", type=float, default=d.jitter_fwhm_ev)
+    p.add_argument("--jitter-frac", type=float, default=d.jitter_frac)
     p.add_argument("--val-frac", type=float, default=d.val_frac)
     p.add_argument("--val-max", type=int, default=d.val_max)
     p.add_argument("--eval-every", type=int, default=d.eval_every)

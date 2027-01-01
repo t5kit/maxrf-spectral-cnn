@@ -100,3 +100,11 @@ def test_finetune_from_checkpoint(tmp_path):
         assert torch.allclose(v, ck["model"][k], atol=1e-6), k
     rows = list(csv.DictReader(open(tmp_path / "ft" / "log.csv")))
     assert {r["phase"] for r in rows} == {"3"}
+
+
+def test_train_with_detector_jitter(tmp_path):
+    data = _toy_data()
+    train(_cfg(tmp_path / "j", phase_steps=(0, 0, 2), jitter_offset_ev=20, jitter_gain=0.004,
+               jitter_fwhm_ev=30), data)  # fmt: skip
+    rows = list(csv.DictReader(open(tmp_path / "j" / "log.csv")))
+    assert rows and all(r["val_loss_jitter"] not in ("", "nan") for r in rows)
