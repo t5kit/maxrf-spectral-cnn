@@ -7,6 +7,9 @@ Two models are released (GitHub Releases of this repository):
   spectrum).
 - ``lowcount``: ``base`` fine-tuned on scale factors 0.01-1 (about 260-26,000 counts per
   spectrum): finds more weak lines in low-count scans, less accurate above ~26,000 counts.
+- ``robust``: ``base`` fine-tuned on spectra with a shifted or stretched energy axis
+  (offset ±25 eV, gain ±0.4%) and wider peaks (FWHM +0-40 eV): for detectors whose
+  resolution differs a little from the training one; slightly less exact on clean data.
 
 A release file holds the weights (float16 for the large layer, see ``export``), the output
 line names and the count range; training checkpoints of ``train.py`` can be used as well.
@@ -63,6 +66,12 @@ RELEASES: dict[str, Release] = {
         "maxrf-cnn-lowcount-v1.pt",
         "7f2e8c515ee80e97f7a3044b4fa8377a0ffa08ed37f509e990a52b2ac8d38c09",
         "fine-tuned for low counts; about 260 to 26,000 counts per spectrum",
+    ),
+    "robust": Release(
+        "robust",
+        "maxrf-cnn-robust-v1.pt",
+        "d039171ab463518e2c250111d45480e27c3d0a32f86a40f661a98662de341ae1",
+        "fine-tuned for small calibration and resolution differences (peaks up to 40 eV wider)",
     ),
 }
 
@@ -139,6 +148,10 @@ def count_range(ck: dict) -> tuple[float, float]:
     return lo * COUNTS_AT_SCALE_1, hi * COUNTS_AT_SCALE_1
 
 
+#: Detector-jitter settings of train.py, kept in the release file when used.
+JITTER_KEYS = ("jitter_offset_ev", "jitter_gain", "jitter_fwhm_ev", "jitter_frac")
+
+
 def export(ckpt: dict, name: str, half: bool = True) -> dict:
     """Release file from a training checkpoint: no optimizer, no paths, float16 FC 1.
 
@@ -166,6 +179,7 @@ def export(ckpt: dict, name: str, half: bool = True) -> dict:
             "batch_size": cfg["batch_size"],
             "lr": cfg["lr"],
             "data": [Path(p).name for p in cfg["data"]],
+            **{k: cfg[k] for k in JITTER_KEYS if cfg.get(k)},
         },
         "license": "CC BY 4.0",
         "attribution": ATTRIBUTION,

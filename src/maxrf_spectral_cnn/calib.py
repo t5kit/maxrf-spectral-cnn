@@ -327,6 +327,8 @@ def assess(
         msg = f"peak widths FWHM (eV): {desc}; {d:+.0f} eV against the training detector"
         if lvl != "ok":
             msg += "; a detector with another resolution gives wrong and false lines"
+            if d > 0:
+                msg += "; try the model trained on wider peaks (--weights robust)"
         add(Check("resolution", lvl, msg))
     else:
         add(Check("resolution", "warn", "no peak to measure the resolution"))

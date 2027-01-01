@@ -70,6 +70,8 @@ def test_assess_stops():
     rng = (1300, 2.6e6)
     a = assess(toy_sum_spectrum(TRAIN_AXIS, extra_fwhm=0.2), TRAIN_AXIS, 5000, rng)
     assert _levels(a)["resolution"] == "stop"
+    msg = next(c.message for c in a.checks if c.name == "resolution")
+    assert "--weights robust" in msg  # wider peaks: the robust model is suggested
     a = assess(toy_sum_spectrum(TRAIN_AXIS, rh=False), TRAIN_AXIS, 5000, rng)
     assert _levels(a)["Rh tube"] == "stop"
     a = assess(toy_sum_spectrum(TRAIN_AXIS), None, 5000, rng)

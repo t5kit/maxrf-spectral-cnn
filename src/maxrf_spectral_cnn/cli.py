@@ -56,7 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("model")
     g.add_argument("--weights", default="base",
                    help=f"release name ({', '.join(RELEASES)}) or a weights file "
-                   "(default: base; lowcount below ~1,300 counts per spectrum)")  # fmt: skip
+                   "(default: base; lowcount below ~1,300 counts per spectrum; "
+                   "robust for peaks wider than the training detector's)")  # fmt: skip
     g.add_argument("--device", default="auto", help="auto, cpu, mps or cuda")
     g.add_argument("--batch-size", type=int, default=8192)
     g = p.add_argument_group("checks")
