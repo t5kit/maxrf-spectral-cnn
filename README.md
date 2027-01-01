@@ -30,6 +30,8 @@ the paper's, and the training was shorter than in the paper.
   over a whole data cube, streamed from HDF5 while the device computes.
 - Comparison with PyMca: with the reference maps stored in the scan files, and with our
   own PyMca fit of a crop.
+- **A command for your own scans** (`maxrf-maps`): checks the scan, corrects the energy
+  axis, and writes maps as PNG, TIFF and NumPy. See [below](#elemental-maps-of-your-own-scan-maxrf-maps).
 
 Data: [Zenodo 12583799](https://zenodo.org/records/12583799) (CC BY 4.0, by the
 paper's authors). `Rh231_*` files are synthetic spectra with exact labels; `Eterno*`,
@@ -46,7 +48,68 @@ uv run pytest -q
 The datasets are not included in this repository. Download them from Zenodo into
 `data/raw/` (start with `Rh231_gypsum_sr_1024.h5`, 0.13 GB).
 
-## Usage
+## Elemental maps of your own scan: `maxrf-maps`
+
+One command turns an MA-XRF scan into one elemental map per line (PNG) and the numbers
+behind them (TIFF, NumPy, CSV). The trained weights (about 78 MB) are downloaded from
+the [weights-v1 release](https://github.com/t5kit/maxrf-spectral-cnn/releases/tag/weights-v1)
+on first use, and their SHA-256 is checked.
+
+```
+git clone https://github.com/t5kit/maxrf-spectral-cnn
+cd maxrf-spectral-cnn
+uv sync
+uv run maxrf-maps SCAN.h5                        # maps in SCAN_maps/, next to the scan
+uv run maxrf-maps SCAN.npy --calib 0.0 0.0293    # a NumPy cube and its energy calibration (keV)
+uv run maxrf-maps SCAN.h5 --check-only           # only the checks below, no maps
+uv run maxrf-maps SCAN.h5 --compare PYMCA_DIR    # side by side with a PyMca fit
+```
+
+**Input.** A data cube of raw counts, (rows, columns, channels), in HDF5 (`.h5`,
+`.hdf5`, `.nxs`; the formats of the Zenodo files and generic HDF5) or NumPy (`.npy`).
+Options name the dataset (`--dataset`), the channel order (`--channels-first`) and the
+energy axis (`--energy-dataset`, or `--calib A B [C]` with E = A + B·channel +
+C·channel², as in PyMca). Any number of channels: the spectra are rebinned to the
+1024 bins of the training data.
+
+**Checks before computing.** The network only knows spectra like its training data.
+The command checks the scan first and stops with the reason if it does not fit:
+
+| Check | Needed |
+|---|---|
+| Raw counts | no negative values; not normalised |
+| Energy range | up to about 30 keV (stops below 21 keV) |
+| X-ray tube | a Rh-K scatter peak near 20.2 keV (rhodium anode) |
+| Energy calibration | peak positions (Ar, Ca, Fe, Pb) within ±15 eV after the automatic correction |
+| Detector resolution | peak widths within about 20 eV of the training detector (140–145 eV FWHM at Fe Kα) |
+| Counts per spectrum | about 650 to 2.6 million with `base` (warns outside) |
+
+The command corrects small calibration errors (offset and gain) by itself from the
+peak positions. `--force` computes anyway; the report then says **RESULTS UNVERIFIED**.
+
+**Output** (in `SCAN_maps/`):
+
+| File | Content |
+|---|---|
+| `png/` | maps of the reliable lines (Pb-L, Cu-K, Fe-K, Ca-K, Zn-K, Ti-K, K-K, Hg-L), grayscale (`--cmap` for others) |
+| `png_check/` | lines to check against another method (Mn-K, Sr-K, Pb-M, Au-L, Co-K): weak values tend to be low |
+| `overview.png`, `rgb.png` | all main lines on one page; three lines as red, green, blue (`--rgb Hg-L,Cu-K,Pb-L`) |
+| `tiff/`, `maps.npy`, `lines.txt` | the values of all 59 lines, for ImageJ, Python or other software |
+| `summary.csv` | per line: total, percentiles, present or not |
+| `report.txt`, `report.json` | the checks, the calibration correction, the weights used |
+
+The values are **net counts of each emission line, not concentrations**: they depend
+on the layers above and below, as in any XRF fit.
+
+**Which weights** (`--weights`):
+
+| Name | Use it when |
+|---|---|
+| `base` (default) | the scan matches the checks above |
+| `lowcount` | fewer than about 1,300 counts per spectrum (short dwell times) |
+| `robust` | the resolution check warns that the peaks are wider than the training detector's (up to about 40 eV), or the calibration is uncertain |
+
+## Reproducing the results
 
 | Step | Command |
 |---|---|
@@ -66,7 +129,7 @@ inference on a free Google Colab GPU: `notebooks/train_colab.ipynb` and
 `notebooks/infer_colab.ipynb` (pack the code with `scripts/make_colab_zip.sh`);
 `notebooks/evaluate_scans_colab.ipynb` downloads several scans one after the other and
 runs the maps, the comparison and the cross-talk check on each;
-`notebooks/finetune_colab.ipynb` runs the low-count fine-tuning of Section 5.
+`notebooks/finetune_colab.ipynb` runs the low-count fine-tuning of Section 5, `notebooks/robust_colab.ipynb` the calibration and resolution fine-tuning of Section 6.
 
 ## Results
 
@@ -270,6 +333,34 @@ a little from Section 1: another draw of spectra and noise.)
   which supports Section 3: most of the weak reference values are leakage, not
   signal the CNN misses.
 
+### 6. Robustness to calibration and resolution (our experiment, not in the paper)
+
+A network trained on one instrument is sensitive to its energy axis: with the axis
+shifted by 30 eV, or stretched by 0.5%, the median error of the main lines grows from
+2% to 10–17% and absent lines start to appear. We fine-tuned phase 3 for 20,000 steps
+on spectra distorted on the fly (80% of them; counts are kept, only moved): axis
+offset ±25 eV, gain ±0.4%, peaks 0–40 eV wider (`train.py --jitter-offset-ev 25
+--jitter-gain 0.004 --jitter-fwhm-ev 40 --jitter-frac 0.8`; `notebooks/robust_colab.ipynb`;
+evaluation `scripts/eval_robust.py`). This is the `robust` release.
+
+Held-out synthetic spectra at scale 1 (about 26,000 counts); median relative error over
+10 main lines / share of absent lines predicted above 1 count:
+
+| Spectra | base | robust |
+|---|---|---|
+| as simulated | 2.0% / 1.1% | 2.2% / 0.6% |
+| axis offset ±30 eV | 10.2–10.3% / 11.6–13.2% | 2.2–2.5% / 0.8–0.9% |
+| gain ±0.5% | 16.3–17.4% / 15.7–16.5% | 2.4–2.6% / 1.1–1.4% |
+| peaks 60 eV wider | 9.7% / 10.7% | 2.4% / 1.8% |
+
+On a 100 × 100 crop of `Vergine` with the same distortions, the strong lines (Pb-L,
+Fe-K, Ca-K, Zn-K) change by up to 30–40% with `base` and mostly within 5% with
+`robust`. Weak lines (Hg-L, Mn-K, nearly absent in this crop) still vary. On the
+undistorted scan, `robust` agrees with the reference maps about as well as `base`
+(Pb-L sum ratio 0.98 instead of 1.00), and at high counts (scale 10) its median error
+is 1.7% instead of 1.2%. `maxrf-maps` corrects offset and gain itself, so `base` stays
+the default; `robust` is for detectors with wider peaks.
+
 ### Limitations
 
 - The training is shorter than the paper's.
@@ -277,6 +368,9 @@ a little from Section 1: another draw of spectra and noise.)
   published; ours is built from the file and from guessed setup values.
 - The detection limit above is measured on synthetic spectra, whose pigment mixtures
   differ from real paintings.
+- All training spectra simulate one setup (Rh tube, polycapillary optics, the authors'
+  detector). Other tubes, filters or geometries are outside what the network has seen;
+  `maxrf-maps` checks what it can (tube, calibration, resolution, counts).
 
 ## Our choices where the paper is unclear
 
