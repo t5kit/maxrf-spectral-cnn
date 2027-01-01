@@ -1,5 +1,7 @@
 # maxrf-spectral-cnn
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/t5kit/maxrf-spectral-cnn/blob/main/notebooks/demo_colab.ipynb)
+
 ![maxrf-spectral-cnn: CNN elemental maps of a Raphael panel (red Hg-L, green Cu-K, blue Pb-L)](docs/images/banner.png)
 
 Unofficial PyTorch implementation of
@@ -54,6 +56,12 @@ One command turns an MA-XRF scan into one elemental map per line (PNG) and the n
 behind them (TIFF, NumPy, CSV). The trained weights (about 78 MB) are downloaded from
 the [weights-v1 release](https://github.com/t5kit/maxrf-spectral-cnn/releases/tag/weights-v1)
 on first use, and their SHA-256 is checked.
+
+**Try it without installing anything:** the
+[Colab demo](https://colab.research.google.com/github/t5kit/maxrf-spectral-cnn/blob/main/notebooks/demo_colab.ipynb)
+makes the maps of a small sample scan (a part of the *Virgin Mary* panel from the
+authors' data, summed over 4 × 4 pixels; `scripts/make_sample.py`) and then of a file you
+upload, in the browser.
 
 ```
 git clone https://github.com/t5kit/maxrf-spectral-cnn

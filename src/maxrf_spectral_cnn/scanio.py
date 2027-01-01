@@ -42,7 +42,8 @@ class Scan:
 
     def read_rows(self, start: int, stop: int) -> np.ndarray:
         """Spectra of rows start:stop, float32, shape (stop - start, cols, channels)."""
-        return self._reader(start, stop)  # type: ignore[misc]
+        x = self._reader(start, stop)  # type: ignore[misc]
+        return x if x.flags.writeable else x.copy()  # torch warns on read-only arrays
 
 
 def open_scan(
