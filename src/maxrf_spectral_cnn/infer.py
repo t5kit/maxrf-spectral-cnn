@@ -30,7 +30,9 @@ import numpy as np
 import torch
 
 from .model import MatmulCNN, SpectralCNN
+from .scanio import Scan, open_scan
 from .train import pick_device
+from .weights import FORMAT, load_file
 
 
 @dataclass(frozen=True)
@@ -62,29 +64,36 @@ def read_reference(path: str | Path, names: list[str]) -> np.ndarray:
 
 
 def load_model(ckpt_path: str | Path, device: torch.device | str = "cpu", matmul: bool = True):
-    """Model from a training checkpoint; Softplus on if the checkpoint is from phase 3.
+    """Model from a release file or a training checkpoint (see ``weights``).
 
-    On the CPU the network is computed with matrix products (``MatmulCNN``, same results,
-    much faster than ``Conv1d`` on Apple Silicon) unless ``matmul=False``.
+    Softplus is on for release files and for checkpoints from phase 3. On the CPU the
+    network is computed with matrix products (``MatmulCNN``, same results, much faster
+    than ``Conv1d`` on Apple Silicon) unless ``matmul=False``.
     """
     device = torch.device(device)
-    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
-    cfg, lines = ck["config"], ck["output_lines"]
-    model = SpectralCNN(n_out=len(lines), extra_relu=cfg["extra_relu"])
+    ck = load_file(ckpt_path, device)
+    lines = ck["output_lines"]
+    if ck.get("format") == FORMAT:
+        extra_relu, softplus = ck["extra_relu"], ck["softplus"]
+    else:
+        cfg = ck["config"]
+        extra_relu, softplus = cfg["extra_relu"], ck["step"] > sum(cfg["phase_steps"][:2])
+    model = SpectralCNN(n_out=len(lines), extra_relu=extra_relu)
     model.load_state_dict(ck["model"])
-    model.softplus = ck["step"] > sum(cfg["phase_steps"][:2])
+    model.softplus = softplus
     if matmul and device.type == "cpu":
         model = MatmulCNN(model)
     return model.to(device).eval(), list(lines), ck
 
 
-def _reader(path: Path, rows_per_block: int, q: queue.Queue) -> None:
+def _step(ck: dict) -> int:
+    return int(ck["training"]["steps"]) if "training" in ck else int(ck["step"])
+
+
+def _reader(scan: Scan, rows_per_block: int, q: queue.Queue) -> None:
     try:
-        with h5py.File(path, "r") as f:
-            ds = f["data"]
-            for r in range(0, ds.shape[0], rows_per_block):
-                block = ds[r : r + rows_per_block].astype(np.float32)
-                q.put((r, block))
+        for r in range(0, scan.shape[0], rows_per_block):
+            q.put((r, scan.read_rows(r, min(r + rows_per_block, scan.shape[0]))))
         q.put(None)
     except BaseException as e:  # hand the error to the consumer
         q.put(e)
@@ -93,26 +102,35 @@ def _reader(path: Path, rows_per_block: int, q: queue.Queue) -> None:
 @torch.no_grad()
 def predict_cube(
     model: torch.nn.Module,
-    scan_path: str | Path,
+    scan: Scan | str | Path,
     device: torch.device | str,
     batch_size: int = 8192,
     rows_per_block: int | None = None,
+    rebin: np.ndarray | None = None,
+    progress=None,
 ) -> tuple[np.ndarray, dict]:
     """Maps (rows, cols, n_out) for a whole scan, and timings.
+
+    ``scan``: a ``scanio.Scan`` or the path of a file in the Zenodo layout. ``rebin``: a
+    matrix (channels, 1024) that puts the spectra on the training axis
+    (``calib.rebin_matrix``); None if they already are. ``progress(done_rows, rows)`` is
+    called after each block.
 
     Timings: ``read_wait_s`` = time spent waiting for the reader (0 when reading is
     faster than computing), ``total_s``, ``spectra_per_s``.
     """
     device = torch.device(device)
-    info = read_scan_info(scan_path)
-    rows, cols, _ = info.shape
+    if not isinstance(scan, Scan):
+        scan = open_scan(scan)
+    rows, cols, ch = scan.shape
     if rows_per_block is None:  # about 64 MB of float64 per block
-        rows_per_block = max(1, (64 << 20) // (cols * info.shape[2] * 8))
+        rows_per_block = max(1, (64 << 20) // (cols * ch * 8))
     n_out = model.n_out
     maps = np.empty((rows, cols, n_out), dtype=np.float32)
+    r_mat = None if rebin is None else torch.from_numpy(np.asarray(rebin, np.float32)).to(device)
 
     q: queue.Queue = queue.Queue(maxsize=2)
-    th = threading.Thread(target=_reader, args=(info.path, rows_per_block, q), daemon=True)
+    th = threading.Thread(target=_reader, args=(scan, rows_per_block, q), daemon=True)
     t0 = time.perf_counter()
     th.start()
     wait = 0.0
@@ -125,9 +143,13 @@ def predict_cube(
         if isinstance(item, BaseException):
             raise item
         r, block = item
-        x = torch.from_numpy(block.reshape(-1, block.shape[-1])).to(device, non_blocking=True)
+        x = torch.from_numpy(block.reshape(-1, ch)).to(device, non_blocking=True)
+        if r_mat is not None:
+            x = x @ r_mat
         out = torch.cat([model(x[a : a + batch_size]) for a in range(0, len(x), batch_size)])
         maps[r : r + block.shape[0]] = out.cpu().numpy().reshape(block.shape[0], cols, n_out)
+        if progress is not None:
+            progress(r + block.shape[0], rows)
     th.join()
     total = time.perf_counter() - t0
     timing = {
@@ -177,14 +199,14 @@ def main(argv: list[str] | None = None) -> None:
     model, lines, ck = load_model(a.ckpt, dev, matmul=not a.conv1d)
     info = read_scan_info(a.scan)
     print(f"{info.path.name}: {info.shape[0]} x {info.shape[1]} pixels, device {dev}, "
-          f"checkpoint step {ck['step']}, softplus {model.softplus}", flush=True)  # fmt: skip
+          f"checkpoint step {_step(ck)}, softplus {model.softplus}", flush=True)  # fmt: skip
     # Warm-up (CUDA/MPS kernels) so the timing is the steady state.
     model(torch.zeros(8, info.shape[2], device=dev))
     maps, timing = predict_cube(model, a.scan, dev, a.batch_size)
     print(f"{timing['n_spectra']} spectra in {timing['total_s']:.1f} s "
           f"({timing['spectra_per_s']:.0f} spectra/s; "
           f"waiting for disk {timing['read_wait_s']:.1f} s)")  # fmt: skip
-    meta = {**timing, "scan": info.path.name, "ckpt_step": ck["step"], "device": device_name(dev)}
+    meta = {**timing, "scan": info.path.name, "ckpt_step": _step(ck), "device": device_name(dev)}
     save_maps(a.out, maps, lines, meta)
     # Timing also as a small text file next to the maps (kept with the other results).
     timing_path = Path(a.out).with_name(Path(a.out).stem + "_timing.json")

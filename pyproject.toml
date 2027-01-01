@@ -9,7 +9,12 @@ dependencies = [
     "torch>=2.4",
     "numpy>=1.26",
     "h5py>=3.10",
+    "matplotlib>=3.8",
+    "tifffile>=2024.1",
 ]
+
+[project.scripts]
+maxrf-maps = "maxrf_spectral_cnn.cli:main"
 
 [dependency-groups]
 dev = [

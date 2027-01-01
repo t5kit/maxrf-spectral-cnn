@@ -45,3 +45,22 @@ def display_name(column: str) -> str:
     el, _, line = column.partition("-")
     greek = {"KL": "Kα", "KM": "Kβ"}
     return f"{el}-{greek.get(line, line)}"
+
+
+#: Lines whose maps we have checked on the nine painting scans of the Zenodo record
+#: (README, section 2): the distribution agrees with the deconvolution (r >= 0.9 where the
+#: element is present). Totals can differ (Zn-K: 0.3-1.0 of the reference).
+RELIABLE: tuple[str, ...] = ("Pb-L", "Cu-K", "Fe-K", "Ca-K", "Zn-K", "Ti-K", "K-K", "Hg-L")
+
+#: Lines that agree less well (weak lines come out too low, overlaps): maps are written
+#: but marked "check".
+CHECK: tuple[str, ...] = ("Mn-K", "Sr-K", "Pb-M", "Au-L", "Co-K")
+
+
+def tier(column: str) -> str:
+    """Tier of a line: reliable, check, or unverified (numbers only, no map by default)."""
+    if column in RELIABLE:
+        return "reliable"
+    if column in CHECK:
+        return "check"
+    return "unverified"
