@@ -63,6 +63,10 @@ makes the maps of a small sample scan (a part of the *Virgin Mary* panel from th
 authors' data, summed over 4 × 4 pixels; `scripts/make_sample.py`) and then of a file you
 upload, in the browser.
 
+**New to this tool?** The [guide for conservators](docs/guide.md) explains, without
+programming, which scans it works on, how to read the maps and the report, what not to
+conclude from them, and what to do when a check stops.
+
 ```
 git clone https://github.com/t5kit/maxrf-spectral-cnn
 cd maxrf-spectral-cnn
