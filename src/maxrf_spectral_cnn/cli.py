@@ -40,14 +40,17 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("\n\n", 1)[1].split("Exit codes")[0],
     )
-    p.add_argument("scan", type=Path, help="scan file: HDF5 (.h5, .hdf5, .nxs) or NumPy (.npy)")
+    p.add_argument("scan", type=Path,
+                   help="scan: HDF5 (.h5, .hdf5, .nxs), NumPy (.npy), Lispix (.rpl + .raw), "
+                   "EDF (a folder with one file per row, or one file)")  # fmt: skip
     p.add_argument("-o", "--out", type=Path, help="output folder (default: SCAN_maps/ next to "
                    "the scan)")  # fmt: skip
     g = p.add_argument_group("input")
     g.add_argument("--dataset", help="HDF5 dataset with the spectra (default: data, or the "
                    "only 3D dataset)")  # fmt: skip
     g.add_argument("--channels-first", action="store_true",
-                   help="the spectra are stored as (channels, rows, cols)")  # fmt: skip
+                   help="the spectra are stored as (channels, rows, cols); "
+                   "EDF: channels along Dim_2")  # fmt: skip
     g.add_argument("--energy-dataset", help="HDF5 dataset with the energy of each channel "
                    "(keV or eV; default: x if present)")  # fmt: skip
     g.add_argument("--calib", type=float, nargs="+", metavar=("A", "B"),

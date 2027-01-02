@@ -73,8 +73,15 @@ uv run maxrf-maps SCAN.h5 --check-only           # only the checks below, no map
 uv run maxrf-maps SCAN.h5 --compare PYMCA_DIR    # side by side with a PyMca fit
 ```
 
-**Input.** A data cube of raw counts, (rows, columns, channels), in HDF5 (`.h5`,
-`.hdf5`, `.nxs`; the formats of the Zenodo files and generic HDF5) or NumPy (`.npy`).
+**Input.** A data cube of raw counts, one spectrum per pixel, in one of these formats:
+
+| Format | Give | Energy axis read from |
+|---|---|---|
+| HDF5 (`.h5`, `.hdf5`, `.nxs`): the Zenodo files, or any file with one 3D dataset | the file | a 1D dataset (`x`, or `--energy-dataset`) |
+| NumPy (`.npy`), shape (rows, columns, channels) | the file | – (give `--calib`) |
+| Lispix RPL/RAW (e.g. exported by Bruker software) | the `.rpl` (the `.raw` next to it) | `depth-origin`/`depth-scale`, or `ev-per-chan` (offset 0 assumed) |
+| EDF (PyMca): one file per row of the map, or one file | the folder, or the file | PyMca keys `MCA a`/`MCA b`/`MCA c` |
+
 Options name the dataset (`--dataset`), the channel order (`--channels-first`) and the
 energy axis (`--energy-dataset`, or `--calib A B [C]` with E = A + B·channel +
 C·channel², as in PyMca). Any number of channels: the spectra are rebinned to the
